@@ -7,7 +7,7 @@ from dotenv import dotenv_values
 
 
 ROOT = Path(__file__).resolve().parent
-ENTRIES = {"bot": ROOT / "bot.py", "qq-tools": ROOT / "qq_tools" / "server.py"}
+ENTRIES = {"bot": ROOT / "bot.py", "supervisor": ROOT / "supervisor.py", "qq-tools": ROOT / "qq_tools" / "server.py"}
 
 
 def _configure_proxy_bypass() -> None:
@@ -32,7 +32,7 @@ def _configure_proxy_bypass() -> None:
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ENTRIES:
-        raise SystemExit("用法：python system_python.py {bot|qq-tools}")
+        raise SystemExit("用法：python system_python.py {bot|supervisor|qq-tools}")
     entry = ENTRIES[sys.argv[1]]
     os.chdir(ROOT)
     _configure_proxy_bypass()
