@@ -155,33 +155,53 @@ def _clean_tags(tags) -> list[str]:
 _guard_mod = None
 
 
-def _outbound(text: str, where: str) -> tuple[str, str]:
-    """发出前过出站守卫（与机器人回复共用同一套规则）。返回 (要发的文本, 拦截提示)。
+def _find_guard_path() -> Path | None:
+    """按 sys.path -> sys.prefix -> patches 快照的顺序寻找出站守卫文件。"""
+    rel = Path("amrita") / "plugins" / "chat" / "utils" / "outbound_guard.py"
+    candidates: list[Path] = []
+    for entry in _sys.path:
+        if entry:
+            p = Path(entry)
+            if p.is_dir():
+                candidates.append(p / rel)
+    candidates.append(Path(_sys.prefix) / "Lib" / "site-packages" / rel)
+    candidates.append(BASE_DIR.parent / "patches" / "files" / "amrita__plugins__chat__utils__outbound_guard.py")
+    return next((c for c in candidates if c.is_file()), None)
 
-    守卫文件在 site-packages 里，按路径加载，不触发 amrita 包的初始化。
-    加载失败时宁可不发配文，也不放行未检查的文本。
+
+def _outbound(text: str, where: str) -> tuple[str, str, str]:
+    """发出前过出站守卫（与机器人回复共用同一套规则）。
+
+    返回 (处理后文本, 状态: ok|blocked|unavailable, 命中类型或异常类名)。
+    守卫文件按路径加载，不触发 amrita 包的初始化；加载或执行失败时宁可拦截，也不放行未检查的文本。
     """
     global _guard_mod
     if not text:
-        return "", ""
+        return "", "ok", ""
     try:
         if _guard_mod is None:
             import importlib.util
-            import sys as _sys
 
-            path = Path(_sys.prefix) / "Lib" / "site-packages" / "amrita" / "plugins" / "chat" / "utils" / "outbound_guard.py"
+            path = _find_guard_path()
+            if path is None:
+                raise FileNotFoundError("outbound_guard.py not found")
             spec = importlib.util.spec_from_file_location("qq_tools_outbound_guard", path)
+            if spec is None or spec.loader is None:
+                raise ImportError("cannot create module spec for outbound_guard")
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _guard_mod = mod
         cleaned, hits, blocked = _guard_mod.guard_text(text)
         if hits:
-            _guard_mod.log_event(f"qq_tools.{where}", hits, blocked, preview=cleaned, length=len(text))
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                _guard_mod.log_event(f"qq_tools.{where}", hits, blocked, preview=cleaned, length=len(text))
         if blocked:
-            return "", "配文疑似包含本机路径或凭据，已被拦截"
-        return cleaned, ""
-    except Exception:
-        return "", "出站检查不可用，配文没有发送"
+            return "", "blocked", ",".join(dict.fromkeys(hits)) or "敏感内容"
+        return cleaned, "ok", ""
+    except Exception as exc:
+        return "", "unavailable", type(exc).__name__
 
 
 
@@ -229,30 +249,47 @@ def _msg_in_session(msg: dict, kind: str, sid: int) -> bool:
 
 
 @mcp.tool()
-def get_members(limit: int = 20, name: str = "", session_key: str = "") -> str:
-    """获取当前群的成员列表，按最近发言时间倒序。用于了解群里有谁、该叫谁什么、要 @ 某人时查 QQ 号。
+def get_members(limit: int = 20, name: str = "", user_id: str = "", session_key: str = "") -> str:
+    """获取当前群的成员列表，按最近发言时间倒序。用于了解群里有谁、该叫谁什么、要 @ 某人时查 QQ 号或按 QQ 号核对群友信息。
 
     Args:
         limit: 返回人数上限，建议 20 以内
-        name: 可选，按昵称或群名片找人（包含这几个字就算），在全群里找，不限最近说过话的
+        name: 可选，按昵称或群名片模糊找人（包含这几个字就算；传入纯数字 QQ 号也可匹配），在全群里找，不限最近说过话的
+        user_id: 可选，按 QQ 号精确查找（纯数字）；填了 user_id 时优先按 QQ 号精确查找，不与 name 叠加过滤
     """
     kind, gid, err = _session(session_key)
     if not err and kind != "group":
         err = "私聊里没有群成员"
     if err:
         return json.dumps({"error": err}, ensure_ascii=False)
+    uid = str(user_id or "").strip()
+    if uid and not re.fullmatch(r"[0-9]+", uid):
+        return json.dumps({"error": "user_id 要填纯数字 QQ 号；按昵称或群名片找人请填 name"}, ensure_ascii=False)
     res = _call("get_group_member_list", {"group_id": gid})
     if res["status"] != "ok":
         return json.dumps({"error": res.get("wording")}, ensure_ascii=False)
     members = sorted(res["data"] or [], key=lambda m: m.get("last_sent_time", 0), reverse=True)
-    key = _clean_text(name, 20).lower()
-    if key:
-        members = [
-            m for m in members
-            if key in str(m.get("card") or "").lower() or key in str(m.get("nickname") or "").lower()
-        ]
+    if uid:
+        members = [m for m in members if str(m.get("user_id") or "") == uid]
         if not members:
-            return json.dumps({"group_id": gid, "total": 0, "members": [], "note": f"群里没找到名字里带「{key}」的人"}, ensure_ascii=False)
+            return json.dumps({"group_id": gid, "total": 0, "members": [], "note": f"群里没有 QQ 号为「{uid}」的成员"}, ensure_ascii=False)
+    else:
+        key = _clean_text(name, 20).lower()
+        if key:
+            is_qq = bool(re.fullmatch(r"[0-9]+", key))
+            members = [
+                m for m in members
+                if (is_qq and str(m.get("user_id") or "") == key)
+                or key in str(m.get("card") or "").lower()
+                or key in str(m.get("nickname") or "").lower()
+            ]
+            if not members:
+                note = (
+                    f"群里没找到 QQ 号为「{key}」或名字里带「{key}」的人"
+                    if is_qq
+                    else f"群里没找到名字里带「{key}」的人"
+                )
+                return json.dumps({"group_id": gid, "total": 0, "members": [], "note": note}, ensure_ascii=False)
     out = [
         {
             "user_id": m.get("user_id"),
@@ -669,10 +706,14 @@ def send_sticker(
         _audit("send_sticker", session_key, False, "表情不存在")
         return json.dumps({"error": "表情不存在，先用 list_stickers 查 id"}, ensure_ascii=False)
 
-    caption, blocked = _outbound(text.strip(), "send_sticker")
-    if blocked:
-        _audit("send_sticker", session_key, False, blocked)
-        return json.dumps({"error": blocked}, ensure_ascii=False)
+    caption, guard_status, guard_detail = _outbound(text.strip(), "send_sticker")
+    if guard_status == "blocked":
+        msg = "配文疑似包含本机路径或凭据，已被拦截"
+        _audit("send_sticker", session_key, False, f"{msg} ({guard_detail})")
+        return json.dumps({"error": msg}, ensure_ascii=False)
+    if guard_status != "ok":
+        _audit("send_sticker", session_key, False, f"出站检查不可用 ({guard_detail})")
+        return json.dumps({"error": "出站检查不可用，配文没有发送"}, ensure_ascii=False)
 
 
     head: list[dict] = []
@@ -1054,8 +1095,11 @@ def report_feedback(content: str, kind: str = "问题", session_key: str = "") -
         return json.dumps({"error": "内容是空的"}, ensure_ascii=False)
     k = kind if kind in _FEEDBACK_KINDS else "其他"
 
-    cleaned, blocked = _outbound(text, "report_feedback")
-    if blocked:
+    cleaned, guard_status, guard_detail = _outbound(text, "report_feedback")
+    if guard_status == "unavailable":
+        _audit("report_feedback", session_key, False, f"出站检查不可用 ({guard_detail})")
+        return json.dumps({"error": "出站检查暂时不可用，这条反馈没有保存，请稍后再试"}, ensure_ascii=False)
+    if guard_status == "blocked":
         cleaned = "（这条反馈疑似含路径或凭据，原文没有保存）"
     record = {
         "time": time.time(), "session": ("群 " if kind_ == "group" else "私聊 ") + str(sid),
@@ -1068,8 +1112,13 @@ def report_feedback(content: str, kind: str = "问题", session_key: str = "") -
     except Exception as e:
         return json.dumps({"error": f"没记上：{e}"}, ensure_ascii=False)
     _rate_hit("report_feedback", session_key)
-    _audit("report_feedback", session_key, True, k)
-    return json.dumps({"ok": True, "note": "已经记下了，管理员会在面板里看到"}, ensure_ascii=False)
+    _audit("report_feedback", session_key, True, f"{k}(脱敏:{guard_detail})" if guard_status == "blocked" else k)
+    note = (
+        "反馈疑似包含具体路径或凭据，原文没有保存；请去掉路径或密钥后再留一次"
+        if guard_status == "blocked"
+        else "已经记下了，管理员会在面板里看到"
+    )
+    return json.dumps({"ok": True, "note": note}, ensure_ascii=False)
 
 
 
