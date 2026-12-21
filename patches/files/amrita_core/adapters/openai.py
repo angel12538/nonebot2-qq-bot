@@ -1,5 +1,6 @@
+import re
 from collections.abc import AsyncGenerator, Iterable, Sequence
-from typing import Literal, cast
+from typing import Literal, NoReturn, cast
 
 import openai
 from amrita_sense.logging import debug_log
@@ -27,7 +28,7 @@ from amrita_core.base.adapter import (
 )
 from amrita_core.config import AmritaConfig
 from amrita_core.contents import MessageMetadataPayload, MessageWithMetadata
-from amrita_core.exceptions import normalize_adapter_errors
+from amrita_core.exceptions import AdapterResponseError, normalize_adapter_errors
 from amrita_core.tools.models import (
     ToolChoice,
     ToolFunctionSchema,
@@ -55,6 +56,58 @@ R2R_MAP: dict[
     "content_filter": "refusal",
     "function_call": "tool_use",
 }
+
+_UPSTREAM_MODERATION_PREFIX = "该内容涉嫌违反"
+_UPSTREAM_MODERATION_RE = re.compile(
+    r"该内容涉嫌违反\s*\[?豆包使用规范\]?|doubao\.com/legal/community_guidelines",
+    re.IGNORECASE,
+)
+
+
+def _is_upstream_moderation_refusal(text: str | None) -> bool:
+    return bool(text) and bool(_UPSTREAM_MODERATION_RE.search(text))
+
+
+def _raise_upstream_moderation_refusal() -> NoReturn:
+    raise AdapterResponseError(
+        "上游渠道触发内容风控拦截（豆包使用规范），自动重试或切换备用预设",
+        adapter="openai",
+        protocol="openai",
+    )
+
+
+class _ModerationPrefixGuard:
+    def __init__(self) -> None:
+        self._buf = ""
+        self._released = False
+
+    def push(self, chunk: str) -> tuple[str | None, bool]:
+        if self._released:
+            return chunk, False
+        self._buf += chunk
+        stripped = self._buf.lstrip()
+        if not stripped:
+            return None, False
+        if _is_upstream_moderation_refusal(stripped):
+            return None, True
+        if _UPSTREAM_MODERATION_PREFIX.startswith(stripped) or (
+            stripped.startswith(_UPSTREAM_MODERATION_PREFIX) and len(stripped) < 96
+        ):
+            return None, False
+        self._released = True
+        out = self._buf
+        self._buf = ""
+        return out, False
+
+    def flush(self) -> tuple[str | None, bool]:
+        if self._released or not self._buf:
+            return None, False
+        if _is_upstream_moderation_refusal(self._buf):
+            return None, True
+        self._released = True
+        out = self._buf
+        self._buf = ""
+        return out, False
 
 
 def _convert_tools(tools: list[ToolFunctionSchema]) -> list[ChatCompletionToolParam]:
@@ -259,6 +312,7 @@ class OpenAIAdapter(ModelAdapter):
 
 
         if self.preset.config.stream and isinstance(completion, openai.AsyncStream):
+            prefix_guard = _ModerationPrefixGuard()
             async with completion as completion:
 
                 headers = completion.response.headers
@@ -307,10 +361,20 @@ class OpenAIAdapter(ModelAdapter):
                             )
                         if (chunk := chunk.choices[0].delta.content) is not None:
                             response += chunk
-                            yield chunk
-                            debug_log(chunk)
+                            out_chunk, blocked = prefix_guard.push(chunk)
+                            if blocked:
+                                _raise_upstream_moderation_refusal()
+                            if out_chunk is not None:
+                                yield out_chunk
+                                debug_log(out_chunk)
                     except IndexError:
                         break
+            flushed, blocked = prefix_guard.flush()
+            if blocked:
+                _raise_upstream_moderation_refusal()
+            if flushed is not None:
+                yield flushed
+                debug_log(flushed)
 
         else:
             if isinstance(completion, ChatCompletion):
@@ -341,6 +405,8 @@ class OpenAIAdapter(ModelAdapter):
                     if completion.choices[0].message.content is not None
                     else ""
                 )
+                if _is_upstream_moderation_refusal(response):
+                    _raise_upstream_moderation_refusal()
                 debug_log(response)
                 yield response
                 if completion.usage:
@@ -457,6 +523,7 @@ class OpenAIAdapter(ModelAdapter):
         pending: dict[int, dict] = {}
 
         if stream and isinstance(completion, openai.AsyncStream):
+            prefix_guard = _ModerationPrefixGuard()
             async with completion as stream_resp:
                 headers = stream_resp.response.headers
                 req_id: str | None = (
@@ -496,7 +563,11 @@ class OpenAIAdapter(ModelAdapter):
                             )
                         if delta.content is not None:
                             response += delta.content
-                            yield delta.content
+                            out_chunk, blocked = prefix_guard.push(delta.content)
+                            if blocked and not pending:
+                                _raise_upstream_moderation_refusal()
+                            if out_chunk is not None:
+                                yield out_chunk
                         for tc_delta in getattr(delta, "tool_calls", None) or []:
                             idx = tc_delta.index
                             if idx is None:
@@ -519,6 +590,11 @@ class OpenAIAdapter(ModelAdapter):
                                     slot["function"]["arguments"] += fn.arguments
                     except IndexError:
                         break
+            flushed, blocked = prefix_guard.flush()
+            if blocked and not pending:
+                _raise_upstream_moderation_refusal()
+            if flushed is not None:
+                yield flushed
         elif isinstance(completion, ChatCompletion):
             choice_obj = completion.choices[0]
             msg = choice_obj.message
@@ -542,6 +618,8 @@ class OpenAIAdapter(ModelAdapter):
                 ),
             )
             response = msg.content or ""
+            if not msg.tool_calls and _is_upstream_moderation_refusal(response):
+                _raise_upstream_moderation_refusal()
             if response:
                 yield response
             if completion.usage:
@@ -628,6 +706,8 @@ class OpenAIAdapter(ModelAdapter):
             **kwargs,
         )
         msg = completion.choices[0].message
+        if not msg.tool_calls and _is_upstream_moderation_refusal(msg.content):
+            _raise_upstream_moderation_refusal()
         metadata = RequestMetadata(
             model=completion.model,
             original_request_id=completion._request_id,
