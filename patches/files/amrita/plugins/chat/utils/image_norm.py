@@ -26,18 +26,18 @@ from PIL import Image, UnidentifiedImageError
 
 __all__ = ["NormalizeResult", "normalize_image"]
 
-
+#  模型 API 明确接受的格式。其余格式一律转码，否则请求会被服务端以 400 拒绝。
 _SUPPORTED_MIMES: Final[frozenset[str]] = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp"}
 )
 
-
+#  允许 Pillow 解码的输入格式白名单：只收常见的真实图片格式，不放任全部解码器
 _ACCEPTED_FORMATS: Final[frozenset[str]] = frozenset(
     {"PNG", "JPEG", "MPO", "GIF", "WEBP", "BMP", "AVIF"}
 )
 
-
-
+#  魔数 -> 格式名。命中即视为预筛通过；一处字节都不匹配就直接拒绝，不进 Pillow。
+#  BMP 的魔数只有两个字节且偏移 0，误判代价低：真伪最终仍由 load() 判定。
 _MAGIC: Final[tuple[tuple[bytes, str], ...]] = (
     (b"\x89PNG\r\n\x1a\n", "PNG"),
     (b"\xff\xd8\xff", "JPEG"),
@@ -47,13 +47,13 @@ _MAGIC: Final[tuple[tuple[bytes, str], ...]] = (
     (b"BM", "BMP"),
 )
 
-
+#  AVIF 的 ftyp 盒位于偏移 4；单独判定，避免与 RIFF 混淆
 _FTYP_OFFSET: Final[int] = 4
-
+#  ftyp 盒头 4 字节长度 + 4 字节类型 + 4 字节 major brand + 4 字节 minor version
 _FTYP_HEADER: Final[int] = 16
 _AVIF_BRANDS: Final[tuple[bytes, ...]] = (b"avif", b"avis")
 
-
+#  Pillow 的 format 名 -> MIME（MPO 是手机的连拍 JPEG，按 jpeg 处理）
 _FORMAT_MIMES: Final[dict[str, str]] = {
     "PNG": "image/png",
     "JPEG": "image/jpeg",
@@ -64,27 +64,27 @@ _FORMAT_MIMES: Final[dict[str, str]] = {
     "AVIF": "image/avif",
 }
 
-
+#  解码后最大像素数（约 32MP；6000×4000 约 24MP），拦解压炸弹：纯色 PNG 可声明上亿像素
 _MAX_PIXELS: Final[int] = 32_000_000
-
+#  可按比例降采样解码的格式：JPEG 能直接跳到 1/2、1/4、1/8 尺度，省掉大部分解码开销
 _DRAFTABLE_FORMATS: Final[frozenset[str]] = frozenset({"JPEG", "MPO"})
-
+#  有损格式：体积超标时可以靠降质换体积
 _LOSSY_MIMES: Final[frozenset[str]] = frozenset({"image/jpeg", "image/webp"})
-
+#  转码为有损格式时的默认质量
 _JPEG_QUALITY: Final[int] = 85
 _WEBP_QUALITY: Final[int] = 85
-
+#  为达标而逐步尝试的质量档（仅对有损格式有意义）
 _FIT_QUALITY_LADDER: Final[tuple[int, ...]] = (85, 70, 55, 40)
-
+#  压缩到达标的最大轮数（每轮先降质，再降尺寸）
 _FIT_MAX_ROUNDS: Final[int] = 4
-
+#  按面积比估算缩放系数时留出的余量，避免刚好卡在边界反复重试
 _FIT_SAFETY: Final[float] = 0.9
-
+#  缩放系数下限，避免为了达标把图缩成马赛克
 _FIT_MIN_SCALE: Final[float] = 0.25
-
-
+#  重编码前从 info 里剔除的键：来源完全不受控，留着等于把注入点带进存储。
+#  icc_profile 尤其要清：Pillow 的 save() 会把它原样写回，等于让攻击者决定色彩解释
 _DROPPED_INFO_KEYS: Final[tuple[str, ...]] = ("comment", "exif", "xmp", "icc_profile")
-
+#  比对时统一转小写：同一份元数据在不同容器里的键名大小写并不一致
 _DROPPED_INFO_KEYS_LOWER: Final[frozenset[str]] = frozenset(_DROPPED_INFO_KEYS)
 
 
@@ -95,7 +95,6 @@ class NormalizeResult:
     raw: bytes = b""
     mime: str = ""
     reason: str = ""
-
     note: str = ""
 
     @property
@@ -123,12 +122,12 @@ def _sniff_format(head: bytes) -> str | None:
     for magic, name in _MAGIC:
         if head.startswith(magic):
             if name == "WEBP":
-
+                #  RIFF 容器还有 wav/avi，必须看 form type
                 return "WEBP" if head[8:12] == b"WEBP" else None
             return name
     if head[_FTYP_OFFSET : _FTYP_OFFSET + 4] == b"ftyp":
-
-
+        #  合法 AVIF 常把 ``mif1`` / ``msf1`` 放在 major brand，只在 compatible brands
+        #  里列 ``avif``；只看 major brand 会把它们误判成不支持
         box_size = int.from_bytes(head[:4], "big")
         end = len(head) if box_size < _FTYP_HEADER else min(len(head), box_size)
         brands = [head[_FTYP_OFFSET + 4 : _FTYP_OFFSET + 8]]
@@ -200,7 +199,6 @@ def _encode_animation(img: Image.Image, fmt: str) -> bytes | None:
     return buffer.getvalue()
 
 
-
 _SHEET_FRAMES: Final[int] = 4
 _SHEET_TILE: Final[int] = 384
 
@@ -220,7 +218,6 @@ def _frame_sheet(img: Image.Image) -> tuple[Image.Image, str] | None:
     total = int(getattr(img, "n_frames", 1) or 1)
     if total <= 1:
         return None
-
     span = min(total, 300)
     picks = sorted({round(i * (span - 1) / (_SHEET_FRAMES - 1)) for i in range(_SHEET_FRAMES)})
     frames: list[Image.Image] = []
@@ -315,8 +312,8 @@ def normalize_image(
     """
     if not raw:
         return NormalizeResult(reason="图片内容为空")
-
-
+    #  魔数预筛：白名单外的字节根本不进 Pillow，别让任何解码器先摸到输入。
+    #  64 字节够看到 ftyp 盒的若干个 compatible brand，超出部分本来也不参与判定
     sniffed = _sniff_format(raw[:64])
     if sniffed is None:
         return NormalizeResult(reason="不支持的文件类型")
@@ -334,11 +331,10 @@ def normalize_image(
             box = _resize_box(width, height, max_width, max_height)
             needs_resize = box is not None
             if needs_resize and fmt in _DRAFTABLE_FORMATS:
-
+                #  JPEG 允许按比例降采样解码：大图能省掉大部分解码时间与内存
                 img.draft("RGB", box)
-
+            #  open() 只读文件头，必须 load() 才真正解码，也才能识破伪装成图片的数据
             img.load()
-
             if _is_animated(img) and _sheet_enabled():
                 made = _frame_sheet(img)
                 if made is not None:
@@ -353,12 +349,11 @@ def normalize_image(
                     fitted = _fit(sheet, "image/png", max_bytes)
                     if fitted.ok:
                         return NormalizeResult(raw=fitted.raw, mime=fitted.mime, note=note)
-
                     logger.debug(f"动图拼图压缩失败，按原流程处理：{fitted.reason}")
             within_bytes = max_bytes <= 0 or len(raw) <= max_bytes
             if not needs_resize and mime in _SUPPORTED_MIMES and within_bytes:
-
-
+                #  尺寸体积都合格也不一定就能原样返回：源图的 comment / exif / icc 一样
+                #  会跟着字节进存储，带着就得重编码清掉；动图重编码会丢帧，只能放过
                 if not _carries_scrubbed_info(img):
                     return NormalizeResult(raw=raw, mime=mime)
                 if _is_animated(img):
@@ -371,7 +366,7 @@ def normalize_image(
                     logger.debug(f"动图 {fmt} 清理后体积不可控，保留原图")
                     return NormalizeResult(raw=raw, mime=mime)
                 logger.debug(f"图片 {fmt} 带有元数据，重编码以清理")
-
+                #  GIF 没有对应的编码分支，会落到 PNG，出参 MIME 必须跟着换
                 out_mime = _pick_mime(img, mime)
                 return NormalizeResult(
                     raw=_encode_bytes(img, out_mime, None), mime=out_mime
@@ -394,3 +389,7 @@ def normalize_image(
     except (UnidentifiedImageError, OSError, ValueError, MemoryError) as err:
         logger.debug(f"图片解码失败：{type(err).__name__}: {err}")
         return NormalizeResult(reason="内容不是可解析的图片")
+
+
+#  TODO(310EOF)：Python 3.10 支持结束后升 pillow>=13.0.0，届时可删掉 _sniff_format 预筛与
+#  _scrub_info 的兜底，该版本的解码器修复与元数据清理已覆盖此处拦截。

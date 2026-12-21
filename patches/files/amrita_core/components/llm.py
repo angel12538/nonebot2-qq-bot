@@ -92,7 +92,7 @@ async def JINJA2_RENDER(
     logger.debug(
         f"Added user message to memory, current message count: {len(data.messages)}"
     )
-
+    # train,memory,chatobj(ChatObject),config will be given to Jinja2
     ip.train = Message.model_validate(ip.train, from_attributes=True)
     ip.train.content = await asyncio.to_thread(
         ip.template.render,
@@ -147,7 +147,7 @@ async def _stream_completion(
     if response is None:
         raise RuntimeError("No final response from chat adapter.")
     if not response.content and not response.tool_calls and response.reasoning_content:
-
+        # A reasoning model spends its output budget on thinking first, so a cap too small for the model leaves nothing for the answer and the turn silently produces an empty reply.
         used = response.usage.completion_tokens if response.usage else "?"
         logger.warning(
             "Provider returned reasoning but no answer and no tool calls "
@@ -192,7 +192,7 @@ async def _shrink_context(
         )
         return False
     if compactor.strategy == "slide":
-
+        #  No fresh measurement: the window is a lower bound on the payload, so estimating from it cuts the same share without paying for a summary call.
         dropped = compactor.slide(wrap.memory, compactor.budget)
         if dropped <= 0:
             return False
@@ -258,7 +258,7 @@ async def LLM_COMPLETION(
     if resp.response is None and wok.final_response is not None:
         resp.response = wok.final_response
     if resp.response is not None:
-
+        # Answer already streamed by the agentic loop; re-asking leaks a tool call.
         if mem.memory is not None and resp.response.usage is not None:
             mem.memory.usage = resp.response.usage
         return
@@ -296,6 +296,6 @@ async def LLM_COMPLETION(
                     response = regenerated
         resp.response = response
         if mem.memory is not None and response.usage is not None:
-
+            # Remember the size this context reached so the next turn can decide whether to compact before calling the model again.
             mem.memory.usage = response.usage
         return

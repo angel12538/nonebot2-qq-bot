@@ -8,27 +8,10 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import aiologic
 from amrita_sense.logging import logger
-from fastmcp import Client
-from fastmcp.client.client import CallToolResult
-from mcp_types import (
-    AudioContent as MCPAudioContent,
-)
-from mcp_types import (
-    BlobResourceContents,
-    EmbeddedResource,
-    ResourceLink,
-    TextResourceContents,
-)
-from mcp_types import (
-    ImageContent as MCPImageContent,
-)
-from mcp_types import (
-    TextContent as MCPTextContent,
-)
 from typing_extensions import Self
 
 from amrita_core.types import (
@@ -40,9 +23,8 @@ from amrita_core.types import (
     TextContent,
 )
 from amrita_core.types.tool import TOOL_RESULT_CONTENT
-from amrita_core.utils import _did_you_mean_hint
+from amrita_core.utils import did_you_mean_hint
 
-from ._parser import resolve_transport
 from .manager import MultiToolsManager, ToolsManager
 from .models import (
     FunctionDefinitionSchema,
@@ -53,11 +35,13 @@ from .models import (
     cast_mcp_properties_to_amrita,
 )
 
+if TYPE_CHECKING:
+    from fastmcp import Client
+    from fastmcp.client.client import CallToolResult
+
 MCP_SERVER_SCRIPT_TYPE = (
-    str | Path
+    str | Path  # Supports: file paths, http(s)://, sse://, stream+http(s)://, stdio://
 )
-
-
 
 SESSION_PARAM = "session_key"
 
@@ -70,7 +54,7 @@ def _trusted_session() -> str:
     return current_uni_id.get()
 
 
-
+# MCP reports only a MIME type; a file block also needs a filename.
 _EXT_BY_MIME: dict[str, str] = {
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
@@ -110,6 +94,22 @@ def _convert_block(block: object) -> Content | None:
     return ``None`` instead of raising: a server that adds a new content kind
     should not break every call, and the text parts still reach the model.
     """
+    from mcp_types import (
+        AudioContent as MCPAudioContent,
+    )
+    from mcp_types import (
+        BlobResourceContents,
+        EmbeddedResource,
+        ResourceLink,
+        TextResourceContents,
+    )
+    from mcp_types import (
+        ImageContent as MCPImageContent,
+    )
+    from mcp_types import (
+        TextContent as MCPTextContent,
+    )
+
     if isinstance(block, MCPTextContent):
         return TextContent(text=block.text)
     if isinstance(block, MCPImageContent):
@@ -170,13 +170,12 @@ class MCPClient:
     _close_waiter: asyncio.Future | None = None
     _close_ttl: int
     _connect_lock: aiologic.Lock
-    _active_calls: int = 0
+    _active_calls: int = 0  # In-flight simple_call counter
 
     def __init__(
         self,
         server_script: MCP_SERVER_SCRIPT_TYPE,
-        connection_ttl: int = 60,
-
+        connection_ttl: int = 60,  # When the connection is not used for a long time, it will be closed
     ):
         """Constructor
 
@@ -202,13 +201,14 @@ class MCPClient:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self._close_ttl == -1:
-            return await self.close_no_wait()
+            await self.close_no_wait()
+            return
         self.close()
 
     async def bound_to(self, tm: ClientManager):
         try:
             tm.register_only(client=self)
-            await tm._load_this(self)
+            await tm.load_client(self)
         except Exception:
             with contextlib.suppress(Exception):
                 await tm.unregister_client(self.server_script)
@@ -232,7 +232,7 @@ class MCPClient:
         """
         self._active_calls += 1
         try:
-
+            # Always cancel pending close-waiter first to prevent the TTL task from closing the connection while call_tool is in progress.
             await self._clean_waiter()
             if self.mcp_client is None:
                 await self._connect()
@@ -252,7 +252,7 @@ class MCPClient:
             if self._active_calls <= 0:
                 self._active_calls = 0
                 if self._close_ttl != -1:
-
+                    # Defer the close: the TTL task reclaims the connection only after the last concurrent call has exited.
                     self.close()
 
     async def _connect(self, update_tools: bool = False):
@@ -261,13 +261,17 @@ class MCPClient:
             update_tools (bool, optional): whether to update the tool list. Defaults to False.
                 When True, tools are always refreshed from the server, even if already connected.
         """
-
+        # Cancel any pending close-waiter outside the lock to avoid deadlock: _clean_waiter cancels the waiter task whose _close() also needs _connect_lock.
         await self._clean_waiter()
         async with self._connect_lock:
             if self.mcp_client is not None:
                 if update_tools:
                     await self._refresh_tools()
                 return
+
+            from fastmcp import Client
+
+            from ._parser import resolve_transport
 
             server_script: MCP_SERVER_SCRIPT_TYPE = self.server_script
             transport = resolve_transport(str(server_script))
@@ -324,13 +328,13 @@ class MCPClient:
         """Close connection (no-op while calls are still in flight)."""
         async with self._connect_lock:
             if self.mcp_client and self._active_calls <= 0:
-
+                # Swap out the client reference BEFORE calling __aexit__ to fix a race condition:
                 client = self.mcp_client
                 self.mcp_client = None
                 try:
                     await client.__aexit__(None, None, None)
                 finally:
-
+                    # Always run waiter-task cleanup, even if __aexit__ fails.
                     await self._clean_waiter()
 
     def _format_tools_for_openai(self):
@@ -378,16 +382,16 @@ class MCPClient:
 class MultiClientManager:
     clients: list[MCPClient]
     script_to_clients: dict[str, MCPClient]
-    name_to_clients: dict[str, MCPClient]
+    name_to_clients: dict[str, MCPClient]  # Map from FunctionName to MCPClient
     tools_remapping: dict[
         str, str
-    ]
+    ]  # Remap duplicate tools for SuggarChat (original_name->remapped_name)
     reversed_remappings: dict[
         str, str
-    ]
+    ]  # Reverse mapping (remapped_name->original_name)
     tools_manager: MultiToolsManager = ToolsManager()
     _lock: aiologic.Lock
-    _is_initialized = False
+    _is_initialized = False  # Whether ToolsMapping is ready
 
     def __init__(self, tools_manager: MultiToolsManager | None = None) -> None:
         super().__init__()
@@ -415,7 +419,7 @@ class MultiClientManager:
             name = self.tools_remapping.get(tool_name) or tool_name
             if name in self.name_to_clients:
                 return self.name_to_clients[name]
-            hint = _did_you_mean_hint(tool_name, list(self.name_to_clients.keys()))
+            hint = did_you_mean_hint(tool_name, list(self.name_to_clients.keys()))
             raise RuntimeError(
                 f"Tool not found: '{tool_name}'"
                 f"{f' (remapped from `{name}`)' if name != tool_name else ''}."
@@ -442,12 +446,10 @@ class MultiClientManager:
     @overload
     def register_only(self, *, client: MCPClient) -> Self:
         """Register MCP Server only, without initialization"""
-        ...
 
     @overload
     def register_only(self, *, server_script: MCP_SERVER_SCRIPT_TYPE) -> Self:
         """Register MCP Server only, without initialization"""
-        ...
 
     def register_only(
         self,
@@ -474,7 +476,7 @@ class MultiClientManager:
                 self.name_to_clients.pop(name, None)
                 if remap := self.tools_remapping.pop(name, None):
                     self.reversed_remappings.pop(remap, None)
-        await self._load_this(client)
+        await self.load_client(client)
 
     async def initialize_scripts_all(
         self, scripts: Iterable[MCP_SERVER_SCRIPT_TYPE]
@@ -490,7 +492,7 @@ class MultiClientManager:
         client: MCPClient = self.get_client_by_script(server_script)
         async with self._lock:
             try:
-                await self._load_this(client)
+                await self.load_client(client)
             except Exception as e:
                 logger.error(f"Failed to initialize MCP Server@{server_script}: {e}")
                 if fail_then_raise:
@@ -499,7 +501,7 @@ class MultiClientManager:
                 self.clients.append(client)
         return self
 
-    async def _load_this(self, client: MCPClient, fail_then_raise=True):
+    async def load_client(self, client: MCPClient, fail_then_raise=True):
         try:
             tools_remapping_tmp = {}
             reversed_remappings_tmp = {}
@@ -532,7 +534,7 @@ class MultiClientManager:
                         ToolData(
                             data=tool,
                             func=self._tools_wrapper(origin_name),
-
+                            # MCP tools carry no trustworthy read/write hint, so every remote call runs on its own.
                             concurrency_safe=False,
                         )
                     )
@@ -558,13 +560,13 @@ class MultiClientManager:
             for client in deepcopy(self.clients):
                 await self.unregister_client(client.server_script, False)
                 self.register_only(client=client)
-                await self._load_this(client, fail_then_raise=False)
+                await self.load_client(client, fail_then_raise=False)
 
     async def initialize_all(self, lock: bool = True):
         """Connect to all MCP Servers"""
         async with self._lock if lock else nullcontext():
             for client in self.clients:
-                await self._load_this(client, False)
+                await self.load_client(client, False)
             self._is_initialized = True
 
     async def unregister_client(self, script_name: str | Path, lock: bool = True):

@@ -36,11 +36,9 @@ UNFINISHED_TAIL_RE = re.compile(
 UNFINISHED_PUNCT_RE = re.compile(r"[，、；：,;:]$")
 FINISHED_TAIL_RE = re.compile(r"[。！？!?…～~]+$")
 
-
 _recent: dict[int, deque] = defaultdict(lambda: deque(maxlen=800))
 _bot_replies: dict[int, deque] = defaultdict(lambda: deque(maxlen=200))
 _seen_seq: dict[int, int] = defaultdict(int)
-
 
 
 
@@ -64,7 +62,7 @@ def _db() -> sqlite3.Connection:
         "PRIMARY KEY (chat_id, seq))"
     )
     cols = {r[1] for r in conn.execute("PRAGMA table_info(read_state)")}
-    if "seen_seq" not in cols:
+    if "seen_seq" not in cols:      # 兼容旧的时间戳版本
         conn.execute("ALTER TABLE read_state ADD COLUMN seen_seq INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE read_state ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0")
     return conn
@@ -90,7 +88,6 @@ def _next_seq(chat_id: int) -> int:
         seq = _seen_seq[chat_id] + 1
     _seen_seq[chat_id] = seq
     return seq
-
 
 
 
@@ -154,7 +151,6 @@ def current_rate(base: float, chat_id: int, now: float | None = None) -> float:
         factor = 1.0
 
     return min(base * factor, MAX_RATE)
-
 
 
 
@@ -251,7 +247,6 @@ def unread_messages(chat_id: int, limit: int = 20) -> list[dict]:
 
 
 
-
 def looks_like_unfinished(text: str) -> bool:
     t = (text or "").strip()
     if not t:
@@ -283,16 +278,6 @@ def settle_window(text: str, window: float, max_wait: float) -> tuple[float, flo
 
 
 
-
-
-
-
-
-
-
-
-
-
 import json as _json
 import random as _random
 
@@ -319,14 +304,14 @@ REASON_TEXT = {
 class _GroupRhythm:
     def __init__(self) -> None:
         self.last_spoke = 0.0
-        self.engaged: dict[int, float] = {}
-        self.pending: set[int] = set()
+        self.engaged: dict[int, float] = {}  # QQ 号 -> 跟进截止时间
+        self.pending: set[int] = set()  # 这次叫醒她的人；她真正开口后转成跟进对象
         self.follow_rounds = 0
         self.silent_streak = 0
-        self.wakes: deque = deque(maxlen=2000)
-        self.proactive_at = 0.0
-        self.proactive_open = False
-        self.msg_ids: deque = deque(maxlen=500)
+        self.wakes: deque = deque(maxlen=2000)  # 非直接叫醒的时间
+        self.proactive_at = 0.0  # 冷场叫醒她的时间；她随后真的开口就算主动开了话题
+        self.proactive_open = False  # 主动开话题后，第一个接话的人一定叫醒她
+        self.msg_ids: deque = deque(maxlen=500)  # 最近的 (消息id, QQ号, 时间)，校验引用和 @ 用
 
 
 _rhythm: dict[int, _GroupRhythm] = defaultdict(_GroupRhythm)
@@ -388,7 +373,6 @@ def _wake_rate_ok(st: _GroupRhythm, now: float) -> bool:
     return not (per_hour and len(st.wakes) >= per_hour)
 
 
-
 _QUESTION_TAIL_RE = re.compile(r"([?？]|[吗嘛么呢])[\s~～。.!！?？]*$")
 _QUESTION_WORD_RE = re.compile(
     r"(为什么|为啥|怎么办|怎么样|怎么回事|咋办|咋整|是不是|有没有|能不能|会不会|要不要|"
@@ -447,7 +431,6 @@ def decide_wake(
             observe = int(_qw("rhythm", "observe_seconds", 300))
             in_observe = observe > 0 and st.last_spoke and now - st.last_spoke <= observe
             if st.proactive_open:
-
                 st.proactive_open = False
                 if in_observe or now - st.last_spoke <= 600:
                     reason = "proactive_reply"
@@ -511,8 +494,8 @@ def note_silence(group_id: int) -> bool:
     if st.silent_streak < int(_qw("rhythm", "silent_limit", 3)):
         return False
     st.silent_streak = 0
-    st.last_spoke = 0.0
-    st.engaged.clear()
+    st.last_spoke = 0.0  # 结束观察期
+    st.engaged.clear()  # 结束跟进
     data = load_wake_configs()
     key = _session_key(group_id)
     cfg = dict(data.get(key) or {})
@@ -553,14 +536,13 @@ def describe_rhythm(group_id: int) -> str:
 
 
 
-
 def note_message_id(group_id: int, message_id: int, user_id: int) -> None:
     """check_rule 每条群消息都记一笔，出站时只认这些 id 和 QQ 号（重启后清空，再查接口兜底）。"""
     try:
         mid, uid = int(message_id or 0), int(user_id or 0)
     except (TypeError, ValueError):
         return
-    if mid and not is_proactive(mid):
+    if mid and not is_proactive(mid):  # QQ 消息 id 可能是负数，0 才是无效
         _rhythm[int(group_id)].msg_ids.append((mid, uid, time.time()))
 
 
@@ -601,16 +583,11 @@ def known_speaker(group_id: int, user_id: int, within: float = 86400) -> bool:
 
 
 
-
-
-
-
-
 PROACTIVE_STATE_PATH = Path.cwd() / "data" / "proactive_state.json"
 PROACTIVE_TEXT = "〔冷场〕"
 PROACTIVE_RETRY_SECONDS = 30 * 60
 PROACTIVE_TIMEOUT_SECONDS = 10 * 60
-_proactive: dict[int, dict] = {}
+_proactive: dict[int, dict] = {}  # 假消息 id -> {group, ts, idle, last}
 
 
 def last_message_ts(group_id: int) -> float:
@@ -665,17 +642,16 @@ def proactive_due(group_id: int, now: float | None = None) -> tuple[int, float] 
         return None
     st = _rhythm[gid]
     if st.last_spoke >= last or st.proactive_at:
-        return None
+        return None  # 最后说话的是她（没人接），或者上一次机会还没处理完
     if wake_config(gid, now).get("mode") == "dive":
         return None
     data = _load_proactive_state()
     s = dict(data.get(str(gid)) or {})
     if s.get("rolled_for") == last:
-
         if s.get("hit", True) or now - s["rolled_at"] < PROACTIVE_RETRY_SECONDS:
             return None
     elif idle > int(_qw("rhythm", "proactive_max_idle_minutes", 180)) * 60:
-        return None
+        return None  # 超过上限的冷场不启动第一次抽签
     today = time.strftime("%Y-%m-%d", time.localtime(now))
     count = int(s.get("count", 0)) if s.get("date") == today else 0
     limit = int(_qw("rhythm", "proactive_daily_limit", 3))

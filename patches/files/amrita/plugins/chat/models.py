@@ -40,7 +40,7 @@ __all__ = [
     "PlaceholderContent",
 ]
 
-
+#  二进制列类型：MySQL 方言把不带 length 的 LargeBinary 渲染成 64KB BLOB，与 max_image_kb 冲突，故显式改用 LONGBLOB
 _MEDIA_BINARY_TYPE = LargeBinary().with_variant(LONGBLOB(), "mysql")
 
 
@@ -59,7 +59,7 @@ class PlaceholderContent(Content[Literal["placeholder"]]):
     description: str = Field(default="", description="媒体描述，可为空")
 
 
-
+# 向 AmritaCore 注册自定义 Content 类型，必须早于任何 Message.model_validate（含记忆反序列化），故本模块最早导入
 register_content(PlaceholderContent)
 
 
@@ -69,16 +69,15 @@ class ContextRecord(Model):
     __tablename__ = "amrita_chat_context_record"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-
+    #  会话 ID（QQPlatform_Group_xxx / QQPlatform_Private_xxx），见 utils/sql.py:make_uni_id
     uni_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    user_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     nickname: Mapped[str] = mapped_column(String(128), default="")
-
+    #  消息发送者在群内的角色（群主/群管理员/普通成员）
     role: Mapped[str] = mapped_column(String(32), default="")
-
     content: Mapped[str] = mapped_column(Text, nullable=False)
-
-
+    #  该条消息附带的图片 media_id 列表（JSON 数组文本）；NULL 表示没有图片，
+    #  兼容迁移前的历史记录，不设服务端默认值
     media_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False
@@ -97,7 +96,7 @@ class ContextMedia(Model):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     media_id: Mapped[str] = mapped_column(String(64), nullable=False)
-
+    #  首次入库时所属的会话 ID（仅用于排障与统计）
     uni_id: Mapped[str] = mapped_column(String(64), nullable=False)
     mime: Mapped[str] = mapped_column(String(64), default="image/jpeg")
     size: Mapped[int] = mapped_column(Integer, default=0)

@@ -4,7 +4,6 @@ from typing import Literal, NoReturn, cast
 
 import openai
 from amrita_sense.logging import debug_log
-from openai._types import SequenceNotStr
 from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.chat.chat_completion_message_param import ChatCompletionMessageParam
@@ -54,7 +53,7 @@ R2R_MAP: dict[
     "length": "max_tokens",
     "tool_calls": "tool_use",
     "content_filter": "refusal",
-    "function_call": "tool_use",
+    "function_call": "tool_use",  # WARNING: Backwards compatibility for legacy OpenAI API versions (pre-2023) that return 'function_call' instead of 'tool_calls'
 }
 
 _UPSTREAM_MODERATION_PREFIX = "该内容涉嫌违反"
@@ -77,6 +76,8 @@ def _raise_upstream_moderation_refusal() -> NoReturn:
 
 
 class _ModerationPrefixGuard:
+    """暂留可能命中豆包风控文案的极短前缀，避免错误正文先于异常被流式发出。"""
+
     def __init__(self) -> None:
         self._buf = ""
         self._released = False
@@ -217,7 +218,6 @@ class OpenAIAdapter(ModelAdapter):
     features = FeatureFlag(
         agentic_call=True,
         input_multimodal=True,
-
         tool_result_multimodal=True,
         fetch_models=True,
     )
@@ -263,7 +263,6 @@ class OpenAIAdapter(ModelAdapter):
             kwargs.update({"stream_options": {"include_usage": True}})
         if stop:
             kwargs["stop"] = stop
-
         try:
             import json as _json, os as _os, time as _time
             from pathlib import Path as _Path
@@ -310,11 +309,11 @@ class OpenAIAdapter(ModelAdapter):
         model_name: str = preset.model
         meta: RequestMetadata | None = None
 
-
+        # Process streaming response
         if self.preset.config.stream and isinstance(completion, openai.AsyncStream):
             prefix_guard = _ModerationPrefixGuard()
             async with completion as completion:
-
+                # Provider-specific request/trace ids: OpenAI uses ``x-request-id``; DeepSeek uses ``x-ds-trace-id``/``eo-log-uuid``.
                 headers = completion.response.headers
                 req_id: str | None = (
                     headers.get("x-request-id")
@@ -324,8 +323,6 @@ class OpenAIAdapter(ModelAdapter):
                 )
                 async for chunk in completion:
                     try:
-
-
                         if chunk.usage:
                             uni_usage = _to_usage(chunk.usage)
                         if not chunk.choices:
@@ -376,34 +373,39 @@ class OpenAIAdapter(ModelAdapter):
                 yield flushed
                 debug_log(flushed)
 
-        else:
-            if isinstance(completion, ChatCompletion):
-                if (
-                    reas_chunk := getattr(
-                        completion.choices[0].message, "reasoning_content", None
-                    )
-                ) is not None:
-                    reasoning = str(reas_chunk)
-                    yield MessageWithMetadata(
-                        content=reasoning,
-                        metadata=MessageMetadataPayload(
-                            type="reasoning_chunk", extra_type="cot_chunk"
-                        ),
-                    )
-                meta = RequestMetadata(
-                    model=completion.model,
-                    original_request_id=completion._request_id,
-                    stop_sequence=None,
-                    stop_reason=(
-                        R2R_MAP.get(completion.choices[0].finish_reason)
-                        if completion.choices[0].finish_reason
-                        else None
+        elif isinstance(completion, ChatCompletion):
+            if (
+                reas_chunk := getattr(
+                    completion.choices[0].message, "reasoning_content", None
+                )
+            ) is not None:
+                reasoning = str(reas_chunk)
+                yield MessageWithMetadata(
+                    content=reasoning,
+                    metadata=MessageMetadataPayload(
+                        type="reasoning_chunk", extra_type="cot_chunk"
                     ),
                 )
-                response = (
-                    completion.choices[0].message.content
-                    if completion.choices[0].message.content is not None
-                    else ""
+            meta = RequestMetadata(
+                model=completion.model,
+                original_request_id=completion._request_id,
+                stop_sequence=None,
+                stop_reason=(
+                    R2R_MAP.get(completion.choices[0].finish_reason)
+                    if completion.choices[0].finish_reason
+                    else None
+                ),
+            )
+            response = (
+                completion.choices[0].message.content
+                if completion.choices[0].message.content is not None
+                else ""
+            )
+            debug_log(response)
+            yield response
+            if completion.usage:
+                uni_usage = UniResponseUsage.model_validate(
+                    completion.usage, from_attributes=True
                 )
                 if _is_upstream_moderation_refusal(response):
                     _raise_upstream_moderation_refusal()
@@ -488,14 +490,12 @@ class OpenAIAdapter(ModelAdapter):
             "temperature": preset_config.temperature,
             "stream": stream,
         }
-
         if stop:
             request_kwargs["stop"] = stop
         if tools:
             request_kwargs["tools"] = _convert_tools(tools)
             request_kwargs["tool_choice"] = choice
         request_kwargs.update(kwargs)
-
 
         try:
             import json as _json, os as _os, time as _time
@@ -519,7 +519,7 @@ class OpenAIAdapter(ModelAdapter):
         reasoning: str | None = None
         uni_usage = None
         meta: RequestMetadata | None = None
-
+        # tool_call index -> accumulated slot (arguments arrive in fragments)
         pending: dict[int, dict] = {}
 
         if stream and isinstance(completion, openai.AsyncStream):
@@ -627,7 +627,7 @@ class OpenAIAdapter(ModelAdapter):
             for idx, tc in enumerate(msg.tool_calls or []):
                 fn = getattr(tc, "function", None)
                 if fn is None:
-
+                    # Custom tool calls carry no function payload.
                     continue
                 pending[idx] = {
                     "id": tc.id,
@@ -728,7 +728,7 @@ class OpenAIAdapter(ModelAdapter):
                 if msg.tool_calls
                 else None
             ),
-
+            # A tool-calling turn may also speak; dropping it hides the text next round.
             content=msg.content or None,
             reasoning_content=getattr(msg, "reasoning_content", None),
             usage=(
@@ -760,8 +760,9 @@ class OpenAIAdapter(ModelAdapter):
             api_key=key,
             timeout=config.llm.llm_timeout,
         )
-        text_seq = cast(SequenceNotStr, texts)
-        response = await client.embeddings.create(input=text_seq, model=model, **kwargs)
+        response = await client.embeddings.create(
+            input=list(texts), model=model, **kwargs
+        )
         return [
             EmbeddingChunk.model_validate(i, from_attributes=True)
             for i in response.data

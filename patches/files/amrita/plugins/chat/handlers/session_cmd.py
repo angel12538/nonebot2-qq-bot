@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -13,13 +14,16 @@ from amrita_core.types.preset import resolve_max_context, resolve_max_output
 from amrita_core.usage import SessionUsageProxy
 from amrita_sense.hook.matcher import MatcherFactory
 from nonebot import logger
-from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent, MessageSegment
+from nonebot.adapters import Bot
 from nonebot.matcher import Matcher
-from nonebot.params import CommandArg
+from nonebot_plugin_alconna import AlconnaResult, CommandResult, Text, UniMessage
 from nonebot_plugin_amrita.database import MemorySessions, UserDataExecutor
 from nonebot_plugin_amrita.memory import CachedUserDataRepository, MemorySessionsSchema
 from nonebot_plugin_orm import get_session
+from sqlalchemy import delete
 
+from amrita.platform.di import EnvelopeNBDep
+from amrita.platform.dto import Envelope
 from amrita.plugins.chat.utils.libchat import add_usage
 
 from ..check_rule import is_bot_admin
@@ -36,11 +40,12 @@ from ..utils.preset import resolve_preset
 from ..utils.session_guard import active_chat_object, is_session_busy, session_lock
 from ..utils.session_tag import TAG_MAX_LEN, spawn_tag_backfill
 from ..utils.sql import get_uni_user_id
+from ._alconna import extract_raw_args
 
 if TYPE_CHECKING:
     from amrita_core.chatmanager import ChatObject as CoreChatObject
 
-
+# 上下文占用低于 MaxTokens 该比例时拒绝压缩
 COMPACT_MIN_RATIO = 0.15
 
 
@@ -75,45 +80,55 @@ def _live_usage(chat: CoreChatObject) -> UniResponseUsage[int] | None:
     return live.usage if live is not None else None
 
 
+# 会话管理
 
 
+def _resolve_session(
+    sessions: Sequence[MemorySessionsSchema], raw: str
+) -> MemorySessionsSchema | None:
+    """在按用户过滤的归档里按 ID 精确匹配，缺失与越权都返回 None。"""
+    token = raw.strip()
+    if token.startswith("#"):
+        token = token[1:]
+    if not token.isdigit():
+        return None
+    try:
+        target_id = int(token)
+    except ValueError:
+        return None
+    return next((item for item in sessions if item.id == target_id), None)
 
-async def _session_list(event: MessageEvent, matcher: Matcher) -> None:
+
+async def _session_list(env: Envelope, matcher: Matcher) -> None:
     """显示历史会话列表"""
     repo = CachedUserDataRepository()
-    sessions = await repo.get_sesssions(get_uni_user_id(event))
+    sessions = await repo.get_sesssions(get_uni_user_id(env))
     if not sessions:
         await matcher.finish("没有历史会话")
-    msg = Message("历史会话\n")
-    for index, s in enumerate(sessions):
+    segments: list[Text] = [Text("历史会话\n")]
+    for s in sessions:
         if s.data.messages:
             label = (s.tag or s.data.visible_summary() or "（无描述）")[:15]
             t = datetime.fromtimestamp(s.created_at).strftime("%Y-%m-%d %I:%M:%S %p")
-
-            msg += MessageSegment.text(
-                f"编号：{index}）{label}... 时间：{t}（ID {s.id}）\n"
-            )
-    await matcher.finish(msg)
+            #  标签来自模型，按文本段发，避免被解析成 CQ 码或提及
+            segments.append(Text(f"ID {s.id}｜{label}｜{t}\n"))
+    await UniMessage(segments).finish()
 
 
-
-async def _session_use(event: MessageEvent, matcher: Matcher, index: str) -> None:
-    """将当前会话覆盖为指定编号的会话"""
+async def _session_use(env: Envelope, matcher: Matcher, index: str) -> None:
+    """将当前会话覆盖为指定 ID 的会话"""
     repo = CachedUserDataRepository()
     try:
-        session_index = int(index)
-        user_sessions = await repo.get_sesssions(get_uni_user_id(event))
-    except ValueError:
-        await matcher.finish("请输入正确的编号")
+        user_sessions = await repo.get_sesssions(get_uni_user_id(env))
     except Exception as e:
         logger.opt(exception=e, colors=True, raw=True).exception("覆盖记忆文件失败。")
         await matcher.finish("覆盖记忆文件失败，这个对话可能损坏了。")
-    if not 0 <= session_index < len(user_sessions):
-        await matcher.finish("请输入正确的编号")
-    target = user_sessions[session_index]
+    target = _resolve_session(user_sessions, index)
+    if target is None:
+        await matcher.finish("请输入正确的会话 ID。")
     try:
-        memory_data = await repo.get_memory(get_uni_user_id(event))
-
+        memory_data = await repo.get_memory(get_uni_user_id(env))
+        #  恢复的是完整快照：消息、摘要、用量一起换回来
         restore_history(memory_data.memory_json, target.data)
         await update_memory(memory_data)
     except Exception as e:
@@ -122,57 +137,42 @@ async def _session_use(event: MessageEvent, matcher: Matcher, index: str) -> Non
     await matcher.send("✅ 已完成记忆覆盖。")
 
 
-async def _session_del(event: MessageEvent, matcher: Matcher, index: str) -> None:
-    """删除指定编号或 ``#ID`` 的会话"""
+async def _session_del(env: Envelope, matcher: Matcher, index: str) -> None:
+    """删除指定 ID 的会话"""
     repo = CachedUserDataRepository()
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
     try:
         user_sessions = await repo.get_sesssions(uni_id)
     except Exception as e:
-        logger.opt(exception=e, colors=True, raw=True).exception(
-            "删除指定编号会话失败。"
-        )
-        await matcher.finish("删除指定编号会话失败。")
+        logger.opt(exception=e, colors=True, raw=True).exception("删除指定会话失败。")
+        await matcher.finish("删除指定会话失败。")
     if not user_sessions:
         await matcher.finish("没有历史会话")
 
-    removed: MemorySessionsSchema | None = None
-    if index.startswith("#"):
-
-        try:
-            target_id = int(index[1:])
-        except ValueError:
-            await matcher.finish("请输入正确的编号或 #ID")
-        removed = next((s for s in user_sessions if s.id == target_id), None)
-        if removed is None:
-            await matcher.finish("该会话已不存在（可能已被删除）。")
-    else:
-        try:
-            session_index = int(index)
-        except ValueError:
-            await matcher.finish("请输入正确的编号")
-        if not 0 <= session_index < len(user_sessions):
-            await matcher.finish("请输入正确的编号")
-        removed = user_sessions[session_index]
+    removed = _resolve_session(user_sessions, index)
+    if removed is None:
+        await matcher.finish("请输入正确的会话 ID。")
 
     try:
         async with get_session() as session:
-            async with UserDataExecutor(uni_id, session) as executor:
-                await executor.remove_session(removed.id)
-
+            #  user_id 一并进谓词：即使插件版本没有该约束，也不能删到别人的行
+            await session.execute(
+                delete(MemorySessions).where(
+                    MemorySessions.id == removed.id,
+                    MemorySessions.user_id == uni_id,
+                )
+            )
             await session.commit()
     except Exception as e:
-        logger.opt(exception=e, colors=True, raw=True).exception(
-            "删除指定编号会话失败。"
-        )
-        await matcher.finish("删除指定编号会话失败。")
+        logger.opt(exception=e, colors=True, raw=True).exception("删除指定会话失败。")
+        await matcher.finish("删除指定会话失败。")
     await matcher.send("✅ 已删除对应的会话。")
 
 
-async def _session_archive(event: MessageEvent, matcher: Matcher) -> None:
+async def _session_archive(env: Envelope, matcher: Matcher) -> None:
     """归档当前会话"""
     repo = CachedUserDataRepository()
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
     try:
         memory_data = await repo.get_memory(uni_id)
     except Exception as e:
@@ -180,7 +180,7 @@ async def _session_archive(event: MessageEvent, matcher: Matcher) -> None:
         await matcher.finish("归档当前会话失败。")
     if not memory_data.memory_json.messages:
         await matcher.finish("当前对话为空！")
-
+    #  副本不能带图片，且要连 abstract/usage 一起带走：先折叠再深拷贝
     fold_media_in_messages(memory_data.memory_json.messages)
     snapshot = AwaredMemory()
     restore_history(snapshot, memory_data.memory_json)
@@ -189,11 +189,11 @@ async def _session_archive(event: MessageEvent, matcher: Matcher) -> None:
         async with get_session() as session:
             async with UserDataExecutor(uni_id, session) as executor:
                 new_id, created_at = await executor.add_session(snapshot)
-
+                #  归档行与清空后的历史同一事务落库，中途崩掉不会只写一半
                 row = await executor.get_or_create_memory()
                 row.memory_json = memory_data.memory_json.model_dump(mode="json")
                 row.extra_prompt = memory_data.extra_prompt
-
+                #  手动归档同样要守保留上限，否则反复归档会突破配置
                 await MemorySessions._expire(
                     session,
                     uni_id,
@@ -201,7 +201,7 @@ async def _session_archive(event: MessageEvent, matcher: Matcher) -> None:
                 )
             await session.commit()
     except BaseException as e:
-
+        #  事务已回滚，把内存里的历史放回去，别让缓存停在「已清空」的假象
         restore_history(memory_data.memory_json, snapshot)
         logger.opt(exception=e, colors=True, raw=True).exception("归档当前会话失败。")
         if isinstance(e, Exception):
@@ -209,15 +209,15 @@ async def _session_archive(event: MessageEvent, matcher: Matcher) -> None:
         raise
     memory_data.clean()
     repo._cached_memory[uni_id] = memory_data
-
+    #  标签生成不占锁：任务体在 dispatch 返回、锁释放后才真正跑
     spawn_tag_backfill(repo, uni_id, new_id, created_at, snapshot)
     await matcher.finish("✅ 当前会话已归档。")
 
 
-async def _session_clear(event: MessageEvent, matcher: Matcher) -> None:
+async def _session_clear(env: Envelope, matcher: Matcher) -> None:
     """清空所有历史会话"""
     repo = CachedUserDataRepository()
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
     user_sessions = await repo.get_sesssions(uni_id)
     if user_sessions:
         async with get_session() as session:
@@ -228,31 +228,33 @@ async def _session_clear(event: MessageEvent, matcher: Matcher) -> None:
 
 
 async def _session_rename(
-    event: MessageEvent, matcher: Matcher, index: str, tag: str
+    env: Envelope, matcher: Matcher, index: str, tag: str
 ) -> None:
-    """按列表编号改名，写入时带上 created_at 防 id 回收。"""
+    """按会话 ID 改名。"""
     repo = CachedUserDataRepository()
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
     try:
-        session_index = int(index)
         user_sessions = await repo.get_sesssions(uni_id)
-    except ValueError:
-        await matcher.finish("请输入正确的编号")
     except Exception as e:
         logger.opt(exception=e, colors=True, raw=True).exception("重命名会话失败。")
         await matcher.finish("重命名会话失败。")
-    if not 0 <= session_index < len(user_sessions):
-        await matcher.finish("请输入正确的编号")
+    target = _resolve_session(user_sessions, index)
+    if target is None:
+        await matcher.finish("请输入正确的会话 ID。")
     new_tag = tag.strip()
     if not new_tag:
-        await matcher.finish("用法：/session rename <编号> <新名称>")
+        await matcher.finish("用法：/session rename <ID> <新名称>")
     if len(new_tag) > TAG_MAX_LEN:
         new_tag = new_tag[:TAG_MAX_LEN]
         await matcher.send(f"名称超过 {TAG_MAX_LEN} 字，已截断。")
-    target = user_sessions[session_index]
     try:
-
         ok = await repo.rename_session(uni_id, target.id, new_tag, target.created_at)
+        if not ok:
+            #  0.5.0 的 MySQL FLOAT 精度会让等值比较失败；先确认这行没被回收复用再降级
+            fresh = await repo.get_sesssions(uni_id)
+            current = next((s for s in fresh if s.id == target.id), None)
+            if current is not None and current.created_at == target.created_at:
+                ok = await repo.rename_session(uni_id, target.id, new_tag)
     except Exception as e:
         logger.opt(exception=e, colors=True, raw=True).exception("重命名会话失败。")
         await matcher.finish("重命名失败。")
@@ -261,9 +263,9 @@ async def _session_rename(
     await matcher.send("✅ 已重命名。")
 
 
+# 元信息
 
-
-
+#  上下文占用条：已用 / 响应预留 / 未用
 _BAR_WIDTH = 10
 _BAR_USED = "🟩"
 _BAR_RESERVED = "🟨"
@@ -295,7 +297,7 @@ def _render_context_bar(used: int, reserved: int, window: int) -> str:
     )
 
 
-async def _session_info(event: MessageEvent, matcher: Matcher) -> None:
+async def _session_info(env: Envelope, matcher: Matcher) -> None:
     """展示当前会话的模型、思考深度与上下文占用
 
     运行中的会话从活 ``ChatObject`` 取上下文规模：``repo`` 缓存的
@@ -303,7 +305,7 @@ async def _session_info(event: MessageEvent, matcher: Matcher) -> None:
     会话空闲时才查库，消息数也只在空闲时展示（见下文说明）。
     """
     config = config_manager.config
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
 
     chat = active_chat_object(uni_id)
     live_memory = _live_memory(chat) if chat is not None else None
@@ -315,7 +317,7 @@ async def _session_info(event: MessageEvent, matcher: Matcher) -> None:
     preset = await resolve_preset()
     window = resolve_max_context(preset, config.core)
     reserved = resolve_max_output(preset, config.core)
-
+    #  usage 是 per-req：provider 上报的最新一次请求的上下文规模
     usage = data.usage
     if chat is not None:
         live = _live_usage(chat)
@@ -345,7 +347,7 @@ async def _session_info(event: MessageEvent, matcher: Matcher) -> None:
     lines.append(f"  压缩线 {threshold:,}（触发比例 {ratio:.0%}）")
     if window > 0 and used >= threshold:
         lines.append("  ⚠️ 已超过压缩线，下次请求前将自动压缩上下文")
-
+    #  消息数只在空闲时展示：运行中 ``memory.messages`` 缺工具消息，数字偏小会误导
     if chat is None:
         roles = Counter(getattr(msg, "role", "?") for msg in data.messages)
         detail = " ".join(f"{role}:{count}" for role, count in roles.items())
@@ -355,10 +357,10 @@ async def _session_info(event: MessageEvent, matcher: Matcher) -> None:
     await matcher.send("\n".join(lines))
 
 
+# 压缩
 
 
-
-async def _session_compact(event: MessageEvent, matcher: Matcher, force: bool) -> None:
+async def _session_compact(env: Envelope, matcher: Matcher, force: bool) -> None:
     """压缩当前会话上下文：将早期消息总结为摘要
 
     调用方已持有 ``session_lock``，本函数内的改内存与写库都在该锁内完成，
@@ -371,7 +373,7 @@ async def _session_compact(event: MessageEvent, matcher: Matcher, force: bool) -
     """
     config = config_manager.config
     repo = CachedUserDataRepository()
-    uni_id = get_uni_user_id(event)
+    uni_id = get_uni_user_id(env)
     memory = await repo.get_memory(uni_id)
     data = memory.memory_json
     if not data.messages:
@@ -388,7 +390,7 @@ async def _session_compact(event: MessageEvent, matcher: Matcher, force: bool) -
             f"未达到 {COMPACT_MIN_RATIO:.0%} 的压缩阈值，暂不需要压缩。"
         )
 
-
+    #  摘要调用单独记账；compact() 成功后清空 usage，故占用与消息数需提前留存
     ledger = SessionUsageProxy(session_id=uni_id, stream_id=f"compact:{uni_id}")
     compactor = ContextCompactor(config=config.core, preset=preset, usage=ledger)
     before_count = len(data.messages)
@@ -420,10 +422,10 @@ async def _session_compact(event: MessageEvent, matcher: Matcher, force: bool) -
     if usage.prompt_tokens or usage.completion_tokens:
         msg += f"（摘要消耗 {usage.prompt_tokens + usage.completion_tokens} tokens）"
 
-
+    #  扩展点：压缩完成后的钩子（消息条数、占用与摘要用量均已确定）
     await MatcherFactory.trigger_event(
         SessionCompactEvent(
-            event=event,
+            event=env,
             matcher=matcher,
             session_id=uni_id,
             before_count=before_count,
@@ -436,22 +438,22 @@ async def _session_compact(event: MessageEvent, matcher: Matcher, force: bool) -
     await matcher.send(msg)
 
 
+# 记忆
 
 
-
-async def _session_forget(event: MessageEvent, matcher: Matcher) -> None:
+async def _session_forget(env: Envelope, matcher: Matcher) -> None:
     """清空当前记忆"""
     repo = CachedUserDataRepository()
-    data = await repo.get_memory(get_uni_user_id(event))
+    data = await repo.get_memory(get_uni_user_id(env))
     clear_history(data.memory_json)
     await update_memory(data)
     await matcher.send("上下文已清除")
 
 
-async def _session_abstract(event: MessageEvent, matcher: Matcher, clear: bool) -> None:
+async def _session_abstract(env: Envelope, matcher: Matcher, clear: bool) -> None:
     """查看或清空当前会话摘要"""
     repo = CachedUserDataRepository()
-    data = await repo.get_memory(get_uni_user_id(event))
+    data = await repo.get_memory(get_uni_user_id(env))
     if clear:
         clear_abstract(data.memory_json)
         await update_memory(data)
@@ -460,12 +462,12 @@ async def _session_abstract(event: MessageEvent, matcher: Matcher, clear: bool) 
         await matcher.send(
             f"当前对话上下文摘要：\n{data.memory_json.visible_summary() or '无'}"
         )
-    data.clean()
+    data.clean()  # Ensure the memory is not dirty
 
 
+# 入口
 
-
-
+#  破坏性指令会与运行中的对话抢同一份记忆，详见 utils/session_guard.py
 _DESTRUCTIVE_SUBS = frozenset(
     {
         "use",
@@ -484,15 +486,12 @@ _DESTRUCTIVE_SUBS = frozenset(
         "压缩",
         "clear",
         "清空",
-        "rename",
-        "重命名",
-        "改名",
     }
 )
 
 _FORCE_FLAGS = frozenset({"force", "-f", "--force"})
 
-
+#  abstract 的查看是只读的，只有带这些参数时才会写库
 _ABSTRACT_SUBS = frozenset({"abstract", "摘要"})
 _ABSTRACT_CLEAR_FLAGS = frozenset({"clear", "clean", "reset"})
 
@@ -500,10 +499,10 @@ _HELP_TEXT = (
     "用法：\n"
     "/session info — 会话元信息（模型/思考/上下文占用）\n"
     "/session list — 历史会话\n"
-    "/session use <编号> — 恢复指定会话\n"
-    "/session del <编号|#ID> — 删除指定会话（#ID 为重试安全的稳定寻址）\n"
+    "/session use <ID> — 恢复指定会话\n"
+    "/session del <ID> — 删除指定会话\n"
     "/session archive — 归档当前会话\n"
-    "/session rename <编号> <新名称> — 重命名归档会话\n"
+    "/session rename <ID> <新名称> — 重命名归档会话\n"
     "/session clear — 删除全部历史会话（需二次确认）\n"
     "/session clear confirm — 确认删除全部历史会话\n"
     "/session compact [force] — 压缩上下文\n"
@@ -535,27 +534,27 @@ async def _dispatch_subcommand(
     sub: str,
     arg_list: list[str],
     force: bool,
-    event: MessageEvent,
+    env: Envelope,
     matcher: Matcher,
 ) -> None:
     """按子命令分发（``force`` 对 compact 另有跳过阈值检查的含义）"""
     rest = _sub_arg(arg_list)
     match sub:
         case "info" | "信息" | "元信息":
-            await _session_info(event, matcher)
+            await _session_info(env, matcher)
         case "list" | "历史" | "列表":
-            await _session_list(event, matcher)
+            await _session_list(env, matcher)
         case "use" | "set" | "覆盖" | "恢复":
-            await _session_use(event, matcher, rest)
+            await _session_use(env, matcher, rest)
         case "del" | "delete" | "删除":
-            await _session_del(event, matcher, rest)
+            await _session_del(env, matcher, rest)
         case "archive" | "归档":
-            await _session_archive(event, matcher)
+            await _session_archive(env, matcher)
         case "rename" | "重命名" | "改名":
             parts = [a for a in arg_list[1:] if a not in _FORCE_FLAGS]
             if len(parts) < 2:
-                await matcher.finish("用法：/session rename <编号> <新名称>")
-            await _session_rename(event, matcher, parts[0], " ".join(parts[1:]))
+                await matcher.finish("用法：/session rename <ID> <新名称>")
+            await _session_rename(env, matcher, parts[0], " ".join(parts[1:]))
         case "clear" | "清空":
             if rest not in ("confirm", "确认"):
                 await matcher.finish(
@@ -563,40 +562,42 @@ async def _dispatch_subcommand(
                     "   如果你只是想清空当前对话上下文，请用 /session forget。\n\n"
                     "确认请发送：/session clear confirm"
                 )
-            await _session_clear(event, matcher)
+            await _session_clear(env, matcher)
         case "compact" | "压缩":
-            await _session_compact(event, matcher, force)
+            await _session_compact(env, matcher, force)
         case "forget" | "失忆" | "清除记忆":
-            await _session_forget(event, matcher)
+            await _session_forget(env, matcher)
         case "abstract" | "摘要":
             clear = rest in _ABSTRACT_CLEAR_FLAGS
-            await _session_abstract(event, matcher, clear)
+            await _session_abstract(env, matcher, clear)
         case _:
             await matcher.finish(_HELP_TEXT)
 
 
 async def session(
-    bot: Bot, event: MessageEvent, matcher: Matcher, args: Message = CommandArg()
+    bot: Bot,
+    env: EnvelopeNBDep,
+    matcher: Matcher,
+    result: CommandResult = AlconnaResult(),
 ):
     """/session 命令入口"""
-
-    if not await is_bot_admin(event):
+    if not await is_bot_admin(env):
         await matcher.finish("你没有权限执行此命令。")
 
-    arg_list = args.extract_plain_text().strip().split()
+    arg_list = extract_raw_args(result).strip().split()
     sub = arg_list[0] if arg_list else "info"
     force = any(a in _FORCE_FLAGS for a in arg_list[1:])
 
     if _is_destructive(sub, arg_list):
-        if is_session_busy(get_uni_user_id(event)) and not force:
+        if is_session_busy(get_uni_user_id(env)) and not force:
             await matcher.finish(
                 "⚠️ 当前会话正在运行中，该指令的结果会被本轮结束时的记忆回写覆盖。\n"
                 f"   请等待回复完成，或追加 force 等待本轮结束后执行："
                 f"/session {sub} force"
             )
-
-        async with session_lock(event):
-            await _dispatch_subcommand(sub, arg_list, force, event, matcher)
+        #  空闲路径同样必须持锁：否则「检查通过」到「执行」之间可以插入新一轮对话，本轮结束时的记忆回写会覆盖指令刚做的修改
+        async with session_lock(env):
+            await _dispatch_subcommand(sub, arg_list, force, env, matcher)
         return
 
-    await _dispatch_subcommand(sub, arg_list, force, event, matcher)
+    await _dispatch_subcommand(sub, arg_list, force, env, matcher)

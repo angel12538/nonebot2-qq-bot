@@ -15,6 +15,7 @@ from nonebot_plugin_amrita import CachedUserDataRepository
 from nonebot_plugin_amrita.database import InsightsModel
 
 from amrita.plugins.chat.utils.sql import get_uni_user_id
+from amrita.plugins.manager.status_manager import StatusManager
 from amrita.utils.admin import send_to_admin
 
 from ..check_rule import FakeEvent
@@ -26,7 +27,7 @@ from ..utils.functions import (
     split_message_into_chats,
 )
 from ..utils.libchat import add_usage, usage_enough
-from ..utils.lock import get_group_lock, get_private_lock
+from ..utils.lock import get_session_lock
 from ..utils.preset import resolve_preset
 
 
@@ -54,13 +55,15 @@ async def _trigger_poke_send(
 
 async def poke_event(event: PokeNotifyEvent, bot: Bot, matcher: Matcher):
     """处理戳一戳事件"""
+    #  /set_enable false 只置 StatusManager，不写 config.enable，必须单独检查
     if (
-        not config_manager.config.enable
+        not StatusManager().ready
+        or not config_manager.config.enable
         or not config_manager.config.function.poke_reply
     ):
-        matcher.skip()
+        matcher.skip()  # 如果功能未启用或未配置戳一戳回复，跳过处理
 
-    if event.target_id != event.self_id:
+    if event.target_id != event.self_id:  # 如果目标不是机器人本身，直接返回
         return
     repo = CachedUserDataRepository()
 
@@ -74,16 +77,15 @@ async def poke_event(event: PokeNotifyEvent, bot: Bot, matcher: Matcher):
         if not await usage_enough(event) or not await usage_enough(fake_event):
             return
 
-        if event.group_id is not None:
-            async with get_group_lock(event.group_id):
+        async with get_session_lock(get_uni_user_id(event)):
+            if event.group_id is not None:  # 判断是群聊还是私聊
                 await handle_group_poke(event, bot, matcher, repo)
-        else:
-            async with get_private_lock(event.user_id):
+            else:
                 await handle_private_poke(event, bot, matcher, repo)
     except NoneBotException:
         raise
     except Exception:
-        await handle_poke_exception()
+        await handle_poke_exception()  # 异常处理
 
 
 async def handle_group_poke(
@@ -116,7 +118,7 @@ async def handle_group_poke(
         await bot.get_group_member_info(group_id=event.group_id, user_id=event.user_id)
     )["nickname"]
 
-
+    # 构造发送的消息
     send_messages = [
         CoreMessage(role="system", content=f"{config_manager.group_train}"),
         CoreMessage(
@@ -131,7 +133,7 @@ async def handle_group_poke(
         + MessageSegment.text(response)
     )
 
-
+    # 触发独立钩子：允许修改或拦截（发送流程保持不变）
     message = await _trigger_poke_send(
         Message(message),
         event=event,
@@ -139,7 +141,7 @@ async def handle_group_poke(
         bot=bot,
     )
 
-
+    # 根据配置决定消息发送方式
     if not config_manager.config.function.nature_chat_style:
         await matcher.send(message)
     else:
@@ -155,7 +157,7 @@ async def handle_private_poke(
     repo: CachedUserDataRepository,
 ):
     """处理私聊中的戳一戳事件"""
-
+    # 检查使用限制
     if (
         config_manager.config.usage_limit.enable_usage_limit
         and config_manager.config.usage_limit.user_daily_limit != -1
@@ -164,7 +166,7 @@ async def handle_private_poke(
         if user_meta.called_count >= config_manager.config.usage_limit.user_daily_limit:
             await matcher.finish()
 
-    name = await get_friend_name(event.user_id, bot)
+    name = await get_friend_name(event.user_id, bot)  # 获取好友信息
     send_messages = [
         CoreMessage(role="system", content=f"{config_manager.group_train}"),
         CoreMessage(
@@ -173,7 +175,7 @@ async def handle_private_poke(
         ),
     ]
 
-
+    # 处理戳一戳事件并获取回复
     response = await process_poke_event(event, send_messages, repo)
     message = MessageSegment.text(response)
 
@@ -198,7 +200,7 @@ async def process_poke_event(
     repo: CachedUserDataRepository,
 ) -> str:
     """处理戳一戳事件的核心逻辑"""
-
+    # 直接调用completion API来处理消息
     response: UniResponse | None = None
     async for response_item in call_completion(
         messages=send_messages,
@@ -211,7 +213,7 @@ async def process_poke_event(
     if response is None:
         return "(发生了错误)"
 
-
+    #  usage 由 provider 上报，缺失时 add_usage 只计次不计 token
     usage = response.usage
 
     insights = await InsightsModel.get()
@@ -221,7 +223,7 @@ async def process_poke_event(
     add_usage(user_meta, usage)
     await repo.update_metadata(user_meta)
 
-
+    # 保存insights
     await insights.save()
     return response.content
 
@@ -233,7 +235,7 @@ async def send_split_messages(
 
     私聊不支持 at 段（协议约束），is_group=False 时剥离 at。
     """
-    if response_list := split_message_into_chats(response):
+    if response_list := split_message_into_chats(response):  # 将消息分段
         if is_group:
             first_message = (
                 MessageSegment.at(user_id) + MessageSegment.text(" ") + response_list[0]
@@ -242,7 +244,7 @@ async def send_split_messages(
             first_message = MessageSegment.text(response_list[0])
         await matcher.send(first_message)
 
-
+        # 逐条发送分段消息
         for message in response_list[1:]:
             await matcher.send(message)
             await asyncio.sleep(
@@ -256,7 +258,7 @@ async def handle_poke_exception():
     logger.exception("发生了异常")
     logger.error(f"Exception message: {exc_value!s}")
 
-
+    # 将异常信息发送给管理员
     await send_to_admin(f"出错了！{exc_value},\n{exc_type!s}")
     await send_to_admin(f"{traceback.format_exc()}")
 

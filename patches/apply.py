@@ -6,10 +6,9 @@ import sys
 
 FILES = Path(__file__).resolve().parent / "files"
 VERSIONS = {
-    "amrita": "1.16.0",
-    "amrita_core": "1.4.0",
-    "nonebot_plugin_amrita": "0.5.0",
-    "nonebot_plugin_uniconf": "0.1.3",
+    "amrita": "1.22.4",
+    "amrita_core": "1.7.0",
+    "nonebot_plugin_amrita": "0.5.1",
 }
 
 

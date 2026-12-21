@@ -14,41 +14,42 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 
-from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.matcher import Matcher
 
-from .sql import get_uni_user_id
+from amrita.platform.dto import Envelope
+
+from .sql import get_uni_id
 from .wake_policy import settle_window
 
 __all__ = ["collect_batch", "has_active_batch"]
 
-
-_buffers: defaultdict[tuple[str, str], list[MessageEvent]] = defaultdict(list)
-
+#  待合并信封：键为 (会话 ID, 用户 ID)
+_buffers: defaultdict[tuple[str, str], list[Envelope]] = defaultdict(list)
+#  新消息到达时置位，用于重置批首的静默计时
 _signals: dict[tuple[str, str], asyncio.Event] = {}
 
 
-def _key(event: MessageEvent) -> tuple[str, str]:
-    return (get_uni_user_id(event), event.get_user_id())
+def _key(env: Envelope) -> tuple[str, str]:
+    return (get_uni_id(env), env.actor.user_id)
 
 
-def has_active_batch(event: MessageEvent) -> bool:
-    """该事件所属会话是否正处于防抖批次中。
+def has_active_batch(env: Envelope) -> bool:
+    """该信封所属会话是否正处于防抖批次中。
 
     供消息规则放行批次内的后续消息（例如没命中关键词的图片）。
     """
-    return _key(event) in _signals
+    return _key(env) in _signals
 
 
 async def collect_batch(
-    event: MessageEvent,
+    env: Envelope,
     matcher: Matcher,
     window: float,
     *,
     max_messages: int = 0,
     max_wait: float = 0.0,
-) -> list[MessageEvent] | None:
-    """把事件放进防抖缓冲。
+) -> list[Envelope] | None:
+    """把归一化信封放进防抖缓冲。
 
     Args:
         window: 静默窗口，距最后一条消息超过该时长即收口。
@@ -56,31 +57,31 @@ async def collect_batch(
         max_wait: 单批最长存活时长（秒），<=0 表示不限制。
 
     Returns:
-        批首返回本批事件列表（至少含当前事件）；
+        批首返回本批信封列表（至少含当前信封）；
         非批首返回 None，调用方应直接结束本次流程。
     """
-    key = _key(event)
+    key = _key(env)
     signal = _signals.get(key)
     if signal is not None:
-
-        _buffers[key].append(event)
+        #  已有批首在等待，本条只入桶并触发一次计时重置
+        _buffers[key].append(env)
         signal.set()
         matcher.stop_propagation()
         return None
 
     signal = asyncio.Event()
     _signals[key] = signal
-    _buffers[key].append(event)
+    _buffers[key].append(env)
     loop = asyncio.get_running_loop()
     started = loop.time()
-
+    #  用 asyncio.wait 而不是 wait_for：后者在内层 future 已完成时会把取消吞掉
     waiter = asyncio.ensure_future(signal.wait())
     try:
         while True:
-
-            last = _buffers[key][-1] if _buffers[key] else event
+            last = _buffers[key][-1] if _buffers[key] else env
+            last_text = last.text if hasattr(last, "text") else last.get_message().extract_plain_text()
             cur_window, cur_max_wait = settle_window(
-                last.get_message().extract_plain_text().strip(), window, max_wait
+                last_text.strip(), window, max_wait
             )
             timeout = cur_window
             if cur_max_wait > 0:
@@ -95,11 +96,11 @@ async def collect_batch(
                 break
             waiter = asyncio.ensure_future(signal.wait())
     except BaseException:
-
+        #  批首被取消 / 出错：保留缓冲交给下一条消息接手，避免这批消息静默丢失
         _signals.pop(key, None)
         raise
     finally:
         waiter.cancel()
-    batch = _buffers.pop(key, [event])
+    batch = _buffers.pop(key, [env])
     _signals.pop(key, None)
     return batch

@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import cast
 
 from amrita_core import TextContent, debug_log
 from amrita_core.types import USER_INPUT, Content
@@ -50,12 +51,15 @@ from ...utils.net_guard import (
     fetch_remote_bytes,
     file_url_to_path,
     read_local_bytes,
+    redact_url,
 )
 from ...utils.preset import is_multimodal_enabled
 from ...utils.sql import get_uni_user_id
 
-
+#  单张图片下载超时（秒）
 _IMAGE_DOWNLOAD_TIMEOUT = 30
+#  OneBot 把图片叫 image，Telegram 叫 photo，语义相同，采集侧统一认
+_IMAGE_SEG_TYPES = frozenset({"image", "photo"})
 
 
 def _max_image_bytes() -> int:
@@ -104,7 +108,6 @@ class _ImageFetchResult:
     raw: bytes = b""
     mime: str = ""
     summary: str = ""
-
     note: str = ""
 
     @property
@@ -146,9 +149,8 @@ async def handle_reply(
 
     if msg_type == "xml":
         safe_content = escape_tagged(reply_content)
-
+        # 昵称进的是属性值，需要额外转义双引号，否则可以伪造属性
         safe_name = escape_tagged_attr(safe_name)
-
         safe_user_content = escape_tagged(content)
         result = (
             f"{safe_user_content}\n"
@@ -177,7 +179,10 @@ async def _resolve_media_bytes(value: str, limit: int) -> FetchResult:
     """
     if value.startswith(("http://", "https://")):
         return await fetch_remote_bytes(
-            value, max_bytes=limit, timeout=_IMAGE_DOWNLOAD_TIMEOUT
+            value,
+            max_bytes=limit,
+            timeout=_IMAGE_DOWNLOAD_TIMEOUT,
+            fake_ip_ranges=config_manager.config.context.fake_ip_ranges,
         )
     if value.startswith(("data:", "base64://")):
         raw = decode_inline_bytes(value, max_bytes=limit)
@@ -190,7 +195,7 @@ async def _resolve_media_bytes(value: str, limit: int) -> FetchResult:
             return FetchResult(reason="不允许访问非本机的 file 地址")
     elif "://" in value:
         scheme = value.split("://", 1)[0]
-        logger.debug(f"已拒绝不支持的图片地址协议: {value!r}")
+        logger.debug(f"已拒绝不支持的图片地址协议: {redact_url(value)!r}")
         return FetchResult(reason=f"不支持的图片地址协议（{scheme}）")
     else:
         path = value
@@ -213,16 +218,47 @@ async def _try_image_source(value: str, limit: int) -> _ImageFetchResult:
     try:
         result = await _resolve_media_bytes(value, limit)
     except Exception:
-        logger.opt(exception=True).warning(f"获取图片二进制异常: {value!r}")
+        logger.opt(exception=True).warning(f"获取图片二进制异常: {redact_url(value)!r}")
         return _ImageFetchResult(summary="下载图片时发生未预期异常")
     if (raw := result.data) is None:
         return _ImageFetchResult(summary=result.reason or "图片不可用")
-
+    #  必须真正解码一次：文件头可以被伪造，只有解码能识破伪装成图片的任意数据
     normalized = await _normalize(raw)
     if isinstance(normalized, str):
         debug_log(f"图片归一化失败，已丢弃：{normalized}")
         return _ImageFetchResult(summary=normalized)
     return _ImageFetchResult(raw=normalized[0], mime=normalized[1], note=normalized[2])
+
+
+def _is_image_segment(seg: object) -> bool:
+    """是不是图片段；只认平台都在用的类型名，不为单个适配器写特例分支。"""
+    return str(getattr(seg, "type", "") or "") in _IMAGE_SEG_TYPES
+
+
+async def _telegram_photo_url(bot: Bot, seg: MessageSegment) -> str | None:
+    """把 Telegram 的 file_id 换成可下载地址。
+
+    Telegram 的图片段只有 ``file_id``，没有可直接抓取的 url，必须先用 ``get_file``
+    换出 ``file_path``；地址里的 bot token 由调用方负责在日志中脱敏。
+    """
+    data = getattr(seg, "data", None) or {}
+    file_id = str(data.get("file") or data.get("file_id") or "")
+    get_file = getattr(bot, "get_file", None)
+    config = getattr(bot, "bot_config", None)
+    token = str(getattr(config, "token", "") or "")
+    server = str(getattr(config, "api_server", "") or "https://api.telegram.org/")
+    if not file_id or not callable(get_file) or not token:
+        return None
+    fetcher = cast("Callable[..., Awaitable[object]]", get_file)
+    try:
+        info = await fetcher(file_id=file_id)
+    except Exception:
+        logger.opt(exception=True).debug(f"调用 get_file 获取图片信息失败: {file_id!r}")
+        return None
+    file_path = str(getattr(info, "file_path", "") or "")
+    if not file_path:
+        return None
+    return f"{server.rstrip('/')}/file/bot{token}/{file_path.lstrip('/')}"
 
 
 async def _image_candidates(bot: Bot, seg: MessageSegment) -> AsyncIterator[str]:
@@ -232,6 +268,11 @@ async def _image_candidates(bot: Bot, seg: MessageSegment) -> AsyncIterator[str]
     所以两者都是候选，不能因为拿到了 ``url`` 就放弃 ``file``；
     查询 ``file`` 需要一次协议端往返，因此排在 ``url`` 之后惰性执行。
     """
+    if getattr(seg, "type", "") == "photo":
+        #  Telegram 的 file_id 不是路径，交给平台自己换地址
+        if url := await _telegram_photo_url(bot, seg):
+            yield url
+        return
     if url := str(seg.data.get("url") or ""):
         yield url
     file = seg.data.get("file")
@@ -242,7 +283,7 @@ async def _image_candidates(bot: Bot, seg: MessageSegment) -> AsyncIterator[str]
     except Exception:
         logger.opt(exception=True).debug(f"调用 get_image 获取图片信息失败: {file!r}")
         return
-
+    #  优先用服务端给出的 url，其次是本地文件路径
     for key in ("url", "file"):
         if (value := info.get(key)) is not None:
             yield str(value)
@@ -300,8 +341,7 @@ async def _build_image_contents(
     limit = config_manager.config.context.max_images_per_message
     inspected = 0
     for seg in message:
-
-        if seg.type not in ("image", "mface"):
+        if not _is_image_segment(seg) and getattr(seg, "type", None) != "mface":
             continue
         if limit > 0 and inspected >= limit:
             logger.warning(f"单条消息图片数量超出上限 {limit}，已忽略后续图片")
@@ -309,7 +349,7 @@ async def _build_image_contents(
                 TextContent(text=f"[图片已忽略：单条消息最多 {limit} 张图片]")
             )
             break
-
+        #  先计数再下载：配额约束的是网络开销，与后续成败无关
         inspected += 1
         result = await _fetch_image_bytes(bot, seg)
         if not result.ok:
@@ -358,9 +398,9 @@ async def mark_bot_admin(event: MessageEvent, role: str) -> str:
     """本地补丁：机器人管理员（.env 的 SUPERUSERS 或 lp.admin）在身份栏加「机器人管理员」。
     身份栏由代码按 QQ 号生成，群友消息里的方括号会被转成全角，伪造不出这个标记。"""
     try:
-        from ...check_rule import is_bot_admin
+        from amrita.plugins.perm.API.admin import is_lp_admin_for
 
-        if await is_bot_admin(event):
+        if await is_lp_admin_for(event):
             return f"{role}·机器人管理员" if role else "机器人管理员"
     except Exception:
         pass
@@ -413,10 +453,9 @@ async def synthesize_message_to_msg(
     is_multimodal: bool = await is_multimodal_enabled()
 
     if config_manager.config.parse_segments:
-
+        #  时间戳让模型能判断消息先后与间隔；两种格式都带
         now = format_current_datetime()
         if config_manager.config.function.message_type == "xml":
-
             body = format_msg_tagged(
                 role,
                 str(user_name),
@@ -453,14 +492,12 @@ async def build_user_input(event: MessageEvent, bot: Bot) -> USER_INPUT:
     if is_group:
         from ...utils import wake_policy
 
-
         if wake_policy.is_proactive(event.message_id):
             return wake_policy.proactive_input(event.message_id)
     content: str = await synthesize_message(event.get_message(), bot)
     if content.strip() == "":
         content = ""
-
-    if is_group and getattr(event, "message_id", 0):
+    if is_group and getattr(event, "message_id", 0):  # QQ 消息 id 可能是负数
         content += f"（消息id:{event.message_id}）"
     if event.reply:
         group_id = event.group_id if is_group else None
@@ -495,7 +532,7 @@ async def build_user_input(event: MessageEvent, bot: Bot) -> USER_INPUT:
 
 
 _PREVIEW_MSG_RE = re.compile(r"^(【消息(?: [^】\n]*)?】)\n(.*)\n【消息结束】$", re.S)
-_PREVIEW_ID_RE = re.compile(r"（消息id:-?\d+）$")
+_PREVIEW_ID_RE = re.compile(r"（消息id:-?\d+）$")  # QQ 消息 id 可能是负数
 
 
 def _shorten_record(content: str, max_chars: int) -> str:
@@ -508,7 +545,6 @@ def _shorten_record(content: str, max_chars: int) -> str:
     tail = id_m.group(0) if id_m else ""
     text = body[: id_m.start()] if id_m else body
     if len(text) > max_chars:
-
         text = re.sub(r"&[#A-Za-z0-9]*$", "", text[:max_chars]) + "…"
     return f"{head}\n{text}{tail}\n【消息结束】"
 
@@ -556,7 +592,6 @@ async def unread_preview(event: MessageEvent) -> str | None:
                     .limit(limit)
                 )
             ).scalars().all()
-
             recent_n = int(_qw("wait", "preview_recent", 4) or 0)
             read_rows = []
             if last > 0 and recent_n > 0:

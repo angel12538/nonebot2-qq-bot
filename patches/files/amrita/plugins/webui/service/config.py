@@ -9,7 +9,7 @@ from nonebot import get_driver, get_plugin_config, logger
 from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
 from pydantic import BaseModel, Field
 
-
+# 出厂默认密码（不安全）：检测到正在使用它时，WebUI 将拒绝所有访问
 DEFAULT_WEBUI_PASSWORD = "admin123"
 
 
@@ -21,7 +21,7 @@ class Config(BaseModel):
     webui_enable: bool = True
     webui_user_name: str = "admin"
     webui_password: str = "admin123"
-
+    # 禁用 Dotenv 编辑（默认 true 防敏感数据泄露；为 true 时 WebUI 显示不可用，读写接口均拒绝）
     no_env_editor: bool = True
 
 
@@ -34,34 +34,34 @@ class WsConfig(BaseModel):
 
     system_interval: float = Field(title="系统状态推送间隔（秒）", default=2.0, description="system 频道推送间隔（秒）")
     bot_state_interval: float = Field(title="Bot 状态检查间隔（秒）", default=5.0, description="bot 状态检查间隔（秒）")
-    log_pending_max: int = Field(title="日志广播队列上限",
+    log_pending_max: int = Field(title="日志广播队列上限", 
         default=5000, description="待广播日志队列上限（sink 线程写、dispatcher 消费）"
     )
-    log_replay_limit: int = Field(title="日志默认回放条数",
+    log_replay_limit: int = Field(title="日志默认回放条数", 
         default=500, description="订阅 logs 时默认回放的条数（tail 语义，非全量）"
     )
-    log_replay_limit_max: int = Field(title="日志回放条数上限",
+    log_replay_limit_max: int = Field(title="日志回放条数上限", 
         default=5000, description="前端可请求的回放条数上限（防呆）"
     )
-    log_tail_chunk_size: int = Field(title="日志尾部读取块大小（字节）",
+    log_tail_chunk_size: int = Field(title="日志尾部读取块大小（字节）", 
         default=64 * 1024,
         description="从日志文件尾部读取时每次 seek 的块大小（字节）",
     )
-    log_replay_batch: int = Field(title="日志回放每批条数",
+    log_replay_batch: int = Field(title="日志回放每批条数", 
         default=20,
         description=(
             "日志回放每批发送条数（批间让出事件循环，实时日志可插队，"
             "避免回放历史时实时日志长时间滞后）"
         ),
     )
-    allowed_origins: list[str] = Field(title="额外允许的 Origin",
+    allowed_origins: list[str] = Field(title="额外允许的 Origin", 
         default_factory=list,
         description=(
             "WebSocket 额外允许的 Origin（同源请求自动放行，无需配置；"
             "用于反代等 Host 与 Origin hostname 不一致的部署，留空表示仅允许同站）"
         ),
     )
-    auth_check_interval: float = Field(title="登录状态复检间隔（秒）",
+    auth_check_interval: float = Field(title="登录状态复检间隔（秒）", 
         default=60.0,
         gt=0,
         description=(
@@ -69,7 +69,6 @@ class WsConfig(BaseModel):
             "过期/登出后断开挂机连接，避免长连接长期有效"
         ),
     )
-
     token_number_grouping: Literal["thousand", "wan", "none"] = Field(
         title="token 数分隔符",
         default="thousand",
@@ -87,7 +86,7 @@ class WsConfig(BaseModel):
     )
 
 
-
+# 配置热重载钩子
 
 WsConfigReloadHook = Callable[[WsConfig], Awaitable[None]]
 _reload_hooks: list[WsConfigReloadHook] = []

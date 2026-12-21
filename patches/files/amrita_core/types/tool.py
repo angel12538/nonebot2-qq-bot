@@ -41,7 +41,7 @@ class ToolCall(BaseModel):
 TOOL_RESULT_CONTENT = str | SerializeAsAny[list[Content]]
 """Wire shape of a tool result: plain text, or a list of content blocks."""
 
-
+# Blocks whose external label differs from ``type``; anything else keeps ``type``.
 _BLOCK_LABELS: dict[str, str] = {"image_url": "image"}
 
 

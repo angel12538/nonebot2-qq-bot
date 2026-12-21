@@ -221,7 +221,7 @@ UPDATE_STEP_TOOL = ToolFunctionSchema(
 async def _(ctx: ToolContext) -> str | None:
     msg: str = ctx.data["content"]
     logger.debug(f"[LLM-ProcessMessage] {msg}")
-
+    # Prefer DI field, fall back to chat_object for legacy callers
     stream = ctx.ctx.io_stream
     if stream is None:
         if ctx.ctx.chat_object is None:

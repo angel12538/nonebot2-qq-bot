@@ -88,15 +88,15 @@ async def _collect_images(
     if budget <= 0:
         return images
     remaining = budget
-
-
+    #  预算优先给最近的记录：条目按时间正序排列，越靠后越接近当前对话，
+    #  按正序分配会让最新的图先被挤掉，与 expand_media_in_messages 的口径也不一致
     for index in range(len(entries) - 1, -1, -1):
         if remaining <= 0:
             break
         for media_id in entries[index].media_ids[:remaining]:
             data_uri = await load_media_data_uri(media_id)
             if data_uri is None:
-
+                #  媒体可能已按 TTL 淘汰，跳过即可，不影响文本记录
                 continue
             images.setdefault(index, []).append(_image_block(data_uri))
             remaining -= 1
@@ -144,10 +144,10 @@ async def read_context(tool_ctx: ToolContext) -> TOOL_RESULT_CONTENT:
     )
     images = await _collect_images(entries, budget)
     if not images:
-
+        #  没还原出图（开关关闭/媒体已淘汰/预算为 0）时退回纯文本，保持返回类型稳定
         return header + "\n" + "\n".join(entry.content for entry in entries)
 
-
+    #  有图时按「记录 -> 该记录的图」顺序交错排布，保持图片与发送者的对应关系
     blocks: list[Content] = []
     lines: list[str] = [header]
     for index, entry in enumerate(entries):

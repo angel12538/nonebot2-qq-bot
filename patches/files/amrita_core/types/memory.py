@@ -39,7 +39,6 @@ class MemoryModel(DirtyAwareBaseModel):
         if not isinstance(value, dict) or "summary_parts" in value:
             return value
         value = dict(value)
-
         source_at = value.get("time") or 0
         abstract = value.get("abstract")
         value["summary_parts"] = (

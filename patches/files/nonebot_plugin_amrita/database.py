@@ -21,7 +21,7 @@ from sqlalchemy import (
     BigInteger,
     CursorResult,
     DateTime,
-    Float,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -168,10 +168,9 @@ class InsightsModel(BaseModel):
         now: datetime = datetime.now()
         if _expire_last_check_at and _expire_last_check_at.date() == now.date():
             return
-
         cutoff_date: datetime = now - timedelta(days=max(days, 365))
 
-
+        # 删除过期记录
         stmt = delete(GlobalInsights).where(
             GlobalInsights.date < cutoff_date.strftime("%Y-%m-%d")
         )
@@ -212,7 +211,7 @@ class UserMetadata(Model, HasUserIDModel):
     last_active: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False
     )
-    total_called_count: Mapped[int] = mapped_column(
+    total_called_count: Mapped[int] = mapped_column(  # 长期的历史调用次数
         BigInteger, default=0, nullable=False
     )
     total_input_token: Mapped[int] = mapped_column(
@@ -223,7 +222,7 @@ class UserMetadata(Model, HasUserIDModel):
     )
     tokens_input: Mapped[int] = mapped_column(
         BigInteger, default=0, nullable=False
-    )
+    )  # 当日调用
     tokens_output: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     called_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     __table_args__ = (
@@ -258,15 +257,15 @@ class MemorySessions(Model):
         ForeignKey(f"{UserMetadata.__tablename__}.user_id", ondelete="CASCADE"),
         nullable=False,
     )
-    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
+    created_at: Mapped[float] = mapped_column(Double, default=time.time, nullable=False)
     data: Mapped[dict[str, Any]] = (
-        mapped_column(
+        mapped_column(  # Amrita的Session其实跟像一种“归档”，所以在设计时没有考虑需要修改的场景。
             JSON, nullable=False, server_default=text("'{}'")
         )
     )
-
-
-
+    # 会话标签：归档时由模型生成的一行短摘要，也可由 /session rename 手改。
+    # 旧数据没有这一列，保持 NULL 以区分「从未生成过」与「生成失败」，
+    # 展示侧回落到 data.abstract 再回落到首条用户消息。
     tag: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     __table_args__ = (
         Index("idx_am_sessions_user_id", "user_id"),
@@ -283,22 +282,22 @@ class MemorySessions(Model):
             user_id: 用户ID
             keep_count: 要保留的会话数量，默认为20
         """
-
+        # 查询指定user_id的所有会话，按创建时间倒序排列
         async with session.begin_nested():
             stmt = (
                 select(cls.id)
                 .where(cls.user_id == user_id)
-
-
+                #  与 get 的排序保持同一口径：并列时用 id 兜底，否则保留边界上
+                #  可能删掉 list 顺序里本该留下的那条。
                 .order_by(cls.created_at.desc(), cls.id.desc())
-                .offset(keep_count)
+                .offset(keep_count)  # 跳过要保留的数量，获取需要删除的记录
             )
 
             result = await session.execute(stmt)
             ids_to_delete: list[int] = [row[0] for row in result.fetchall()]
 
             if ids_to_delete:
-
+                # 删除超过保留数量的会话记录
                 delete_stmt = delete(cls).where(cls.id.in_(ids_to_delete))
                 await session.execute(delete_stmt)
 
@@ -308,9 +307,9 @@ class MemorySessions(Model):
     ) -> Sequence[Self]:
         async with database_lock(uni_user_id) if not no_lock else NULL:
             await cls._expire(session, uni_user_id, keep_count=20)
-
-
-
+            #  顺序必须是显式的：/session list 的编号、use / del / rename 都按返回
+            #  下标定位，而在 SQLite 上 id 会回收复用，只靠隐式 rowid 顺序不稳定。
+            #  created_at 相同（同一秒内连归档）时再用 id 兜底。
             stmt = (
                 select(cls)
                 .where(cls.user_id == uni_user_id)
@@ -324,18 +323,18 @@ class UserDataExecutor:
     session: AsyncSession
     user_id: str
     _lock: Lock
-    _transaction: AsyncSessionTransaction
+    _transaction: AsyncSessionTransaction  # (lateinit) When __aenter__ is called, this will be set
     _arg_session: AsyncSession | None = None
     _user_metadata_temp: UserMetadata | None = (
-        None
+        None  # (lazy) This will be set when user metadata is accessed, and can be used to batch updates
     )
     _user_memory_temp: Memory | None = (
-        None
+        None  # (lazy) This will be set when user memory is accessed, and can be used to batch updates
     )
     _user_sessions_temp: Sequence[MemorySessions] | None = (
-        None
+        None  # (lazy) This will be set when user sessions are accessed, and can be used to batch updates
     )
-    _entered: bool = False
+    _entered: bool = False  # Mark whether the context manager has been entered, to prevent multiple __aenter__ calls
     __for_update: bool = False
 
     def __init__(
@@ -364,7 +363,7 @@ class UserDataExecutor:
         await self._transaction.__aenter__()
         self._user_metadata_temp = await (
             self.get_or_create_metadata()
-        )
+        )  # Preload user metadata to prevent deadlocks later
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
@@ -385,7 +384,7 @@ class UserDataExecutor:
         if obj is None:
             obj = model(user_id=self.user_id, **kwargs)
             self.session.add(obj)
-            await self.session.flush()
+            await self.session.flush()  # Flush to get auto-generated ID and catch unique constraint violations early
         else:
             self.session.add(obj)
         return obj
@@ -419,7 +418,11 @@ class UserDataExecutor:
         return data
 
     async def remove_session(self, *id: int):
-        stmt = delete(MemorySessions).where(MemorySessions.id.in_(id))
+        # user_id 一并进谓词：调用方只传 id 时也不能删到别人的归档
+        stmt = delete(MemorySessions).where(
+            MemorySessions.id.in_(id),
+            MemorySessions.user_id == self.user_id,
+        )
         self._user_sessions_temp = [
             session
             for session in self._user_sessions_temp or []
@@ -498,10 +501,10 @@ class UserDataExecutor:
             limit: 返回数量限制，默认10
         """
         async with get_session() as session:
-
+            # 确保只查询今天的记录
             today = datetime.now().date()
 
-
+            # 构建基础查询
             stmt = (
                 select(UserMetadata)
                 .where(

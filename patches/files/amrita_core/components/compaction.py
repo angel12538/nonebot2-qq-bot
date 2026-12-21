@@ -247,7 +247,7 @@ class ContextCompactor:
     ) -> str:
         """Summarize ``prefix``, merging it into ``previous`` when given.
 
-        ``window_start`` 给定时，摘要只保留这一天之后的内容（历史摘要只留近 7 天）。
+        ``window_start`` 给定时，摘要只保留这一天之后的内容（本地补丁：历史摘要只留近 7 天）。
 
         Returns the stripped summary, or an empty string when the model
         produced nothing usable. Callers decide what an empty result means.
@@ -313,11 +313,11 @@ class ContextCompactor:
     async def fold_summary(
         self, messages: CONTENT_LIST_TYPE, parts: list[SummaryPart],
     ) -> tuple[CONTENT_LIST_TYPE, list[SummaryPart]] | None:
-        """把窗口内的素材压成一份「最近 7 天综合摘要」。
+        """把窗口内的素材压成一份「最近 7 天综合摘要」（本地补丁）。
 
         原实现按天各存一条片段，一条跨天建出来的旧摘要（例如「11-11 至 11-18」）只要
         创建时间还在 7 天内，文本里更早的内容就会一直留在提示词里。这里改成：窗口内的
-        旧片段先拼成一份「已有摘要」，和窗口内的新素材一起重写成一条摘要，
+        旧片段先拼成一份「已有摘要」，和窗口内的新素材一起重写成**一条**摘要，
         时间戳取本次压缩时间——7 天内每次压缩都会重写，停止压缩 7 天后整条作废。
         """
         prefix, tail = split_history(messages)
@@ -458,11 +458,11 @@ class ContextCompactor:
         if cut >= len(messages):
             return 0
         if cut <= 0:
-
+            #  Nothing was asked for, but a head made of tool results is invalid wherever the boundary sits: nothing precedes index 0, so no assistant can have declared them.
             index = 0
             while index < len(messages) and isinstance(messages[index], ToolResult):
                 index += 1
-
+            #  A partial sweep leaves the last orphan in place, and consuming the whole head would leave ``memory.messages`` empty, so the history is left alone.
             return 0 if index >= len(messages) else index
         boundaries = [
             index
@@ -582,10 +582,10 @@ async def MANAGE_CONTEXT(
         usage=resp.usage,
     )
     if compactor.strategy == "slide":
-
+        #  `None` rather than 0 so a missing measurement falls through to the message-count ceiling instead of reading as "far below the trigger".
         reported = memory.usage.prompt_tokens if memory.usage is not None else None
         compactor.slide(memory.messages, reported)
-
+        #  The measurement described a payload that no longer exists, so it is cleared for the next request.
         memory.usage = None
     else:
         await compactor.compact(memory)

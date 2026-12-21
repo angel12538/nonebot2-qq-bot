@@ -48,19 +48,19 @@ from nonebot import logger
 
 from .config import CONFIG_DIR, SkillConfig, config_manager
 
-
+# 技能目录：与 model preset 目录（config/chat/models/）同级
 SKILLS_DIR: Path = CONFIG_DIR / "skills"
 
-
+# 技能工具的唯一参数名：用户请求原文透传（经 $ARGUMENTS 注入模板）
 _ARGUMENTS_PARAM = "arguments"
 
-
+# SkillContext 异步初始化互斥锁：discover/重载均在工作线程执行，锁防并发重复创建
 _skill_init_lock = asyncio.Lock()
 
-
+# faskill 在正文前注入的目录前缀行（echo_skill_directory 关闭时剥除）
 _BASE_DIR_PREFIX = "Base directory for this skill:"
 
-
+# 正文与目录前缀之间的分隔（faskill 用两个换行拼接）
 _BASE_DIR_SEP = "\n\n"
 
 _skill_context: SkillContext | None = None
@@ -109,13 +109,14 @@ async def get_skill_context() -> SkillContext:
 def _skill_enabled(name: str, skills_cfg: SkillConfig) -> bool:
     """按 ``[skills]`` 配置判断技能是否启用。
 
-    ``selected`` 非空时仅列表内的技能启用（空列表 = 全部启用）。
+    ``all_skills=True`` 表示全部启用；否则只看 ``selected``，
+    此时空列表意味着一个都不启用——不再拿「空」兼作「全部」的哨兵。
     """
     if not skills_cfg.enable:
         return False
-    if skills_cfg.selected and name not in skills_cfg.selected:
-        return False
-    return True
+    if skills_cfg.all_skills:
+        return True
+    return name in skills_cfg.selected
 
 
 def _strip_base_directory(content: str) -> str:
@@ -215,19 +216,19 @@ def _make_skill_handler(
 
         await _notify_skill_call(tc, skill_name)
 
-
+        # 执行技能（同步 API 放工作线程，避免阻塞事件循环）
         result = await asyncio.to_thread(ctx.invoke_skill, skill_name, str(arguments))
 
         skills_cfg = config_manager.ins_config.skills
         if not skills_cfg.echo_skill_directory:
             result = _strip_base_directory(result)
 
-
+        # 远程沙箱等场景可禁止脚本执行：不注入脚本工具，技能只作为文本说明
         if not skills_cfg.allow_script_execution:
             _revoke_script_tools(tools, ctx, skill_name)
             return result
 
-
+        # 渐进披露 L3：技能被调用后，其脚本工具注入同一会话工具池
         try:
             skill = ctx.load_skill(skill_name)
             if skill.scripts:
@@ -352,7 +353,7 @@ def _make_skill_open_handler(
             _revoke_script_tools(tools, ctx, name)
             return result
 
-
+        # 渐进披露 L3：技能被打开后，其脚本工具注入同一会话工具池
         try:
             skill = ctx.load_skill(name)
             if skill.scripts:
@@ -410,7 +411,7 @@ async def build_skill_tools() -> MultiToolsManager:
     """
     ctx = await get_skill_context()
     skills_cfg = config_manager.ins_config.skills
-
+    # copy+mixin：克隆全局注册表，保留全部全局工具且不污染单例
     tools = clone_tools_manager(ToolsManager())
 
     available = [

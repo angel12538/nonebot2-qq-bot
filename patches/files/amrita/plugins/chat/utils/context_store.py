@@ -99,23 +99,23 @@ __all__ = [
     "store_media",
 ]
 
-
+#  MIME 白名单式校验：只允许 type/subtype 简单结构，防止不可信字符串拼进 data: URI 破坏结构
 _MIME_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}$"
 )
 
-
+#  data URI 解码后的体积硬上限（字节），避免超长负载撑爆内存
 _MAX_DECODED_BYTES = HARD_MAX_IMAGE_BYTES
-
+#  data URI 文本的硬上限（base64 膨胀系数 4/3，再加少量前缀余量）
 _MAX_DATA_URI_LENGTH = (_MAX_DECODED_BYTES // 3 + 1) * 4 + 64
 
-
+#  上一次执行淘汰任务的时间（``time.monotonic()``），节流间隔由配置决定
 _last_prune_at: float = 0.0
-
+#  动态锁池：按资源键（会话 / media_id）分配锁，弱引用保证无人在用时自动回收
 _lock_pool: WeakValueLRUCache[str, aiologic.Lock] = WeakValueLRUCache(
     capacity=2048, loose_mode=True
 )
-
+#  淘汰任务的全局串行锁：避免节流检查与执行被并发穿插（多个协程同时全表删除）
 _prune_lock: aiologic.Lock = aiologic.Lock()
 
 
@@ -173,7 +173,7 @@ def _iter_content_parts(message: CONTENT_LIST_TYPE_ITEM) -> list[Content] | None
     return list(content) if isinstance(content, list) else None
 
 
-
+#  多模态二进制：写入
 
 
 async def store_media(uni_id: str, raw: bytes, mime: str) -> str | None:
@@ -195,10 +195,10 @@ async def store_media(uni_id: str, raw: bytes, mime: str) -> str | None:
         )
         return None
 
-
+    #  mime 会被拼回 ``data:<mime>;base64,``，因此不能透传不可信值
     mime = _sanitize_mime(mime)
     media_id = hashlib.sha256(raw).hexdigest()
-
+    #  并发写入同一 media_id 会撞唯一约束（锁池只串行化本进程，多 worker 共享库时需兜住）
     async with _lock_for(f"media:{media_id}"):
         async with get_session() as session:
             exists = await session.execute(
@@ -218,16 +218,16 @@ async def store_media(uni_id: str, raw: bytes, mime: str) -> str | None:
                 try:
                     await session.commit()
                 except IntegrityError:
-
+                    #  另一个进程刚写入同一行：内容寻址下两者完全等价，直接复用
                     await session.rollback()
                     logger.debug(f"媒体 {media_id[:8]} 已由其它进程写入，复用已有记录")
             else:
-
+                #  再次被引用即续命：TTL 按最近一次使用计算，否则刚被引用的图会先过期
                 stored.created_at = datetime.now()
                 try:
                     await session.commit()
                 except StaleDataError:
-
+                    #  续命的同时淘汰任务把它删了：这条已不存在，重新插入即可
                     await session.rollback()
                     session.add(
                         ContextMedia(
@@ -259,16 +259,16 @@ async def load_media_data_uri(media_id: str) -> str | None:
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+#  读路径：占位符 -> 图片内容
 
 
-
-
+#  不支持图片时占位符的替身：固定字面量，不含 id 与用户可控内容，故不可伪造、无法探测 media_id
 _NO_IMAGE_TEXT = "[图片：当前模型不支持图片输入]"
-
+#  占位符对应的二进制已被淘汰时的说明文本
 _MEDIA_GONE_TEXT = "[图片已过期或不可用]"
-
+#  工具图片无法入库时的说明文本（归一化失败、体积超限或写库失败）
 _TOOL_MEDIA_REJECTED_TEXT = "[图片：工具返回的图片过大或格式不支持]"
-
+#  本次请求的图片数量已用完时的说明文本
 _OVER_BUDGET_TEXT = "[图片：超出本次请求的图片数量上限]"
 
 
@@ -283,7 +283,7 @@ class MediaExpandBudget:
     __slots__ = ("_remaining",)
 
     def __init__(self, limit: int) -> None:
-
+        #  非正数表示不限制
         self._remaining = -1 if limit <= 0 else limit
 
     @property
@@ -297,7 +297,7 @@ class MediaExpandBudget:
             self._remaining -= 1
 
 
-
+#  不限制的预算：``inject_image`` 这类“单张显式注入”不需要配额
 _UNLIMITED_BUDGET = MediaExpandBudget(0)
 
 
@@ -321,7 +321,7 @@ async def _expand_part(
         return part
     if not multimodal:
         return TextContent(text=_NO_IMAGE_TEXT)
-
+    #  先探测预算再查库：超预算的占位符在长历史里可能很多，没必要为它们各查一次
     if budget.exhausted:
         logger.debug("本次请求的图片数量已达上限，占位符降级为说明文本")
         return TextContent(text=_OVER_BUDGET_TEXT)
@@ -329,7 +329,7 @@ async def _expand_part(
     if url is None:
         logger.debug(f"上下文媒体已不可用（{part.media_id[:8]}），降级为说明文本")
         return TextContent(text=_MEDIA_GONE_TEXT)
-
+    #  只在确实产出一张图片时才消耗预算，否则被淘汰的媒体会白占名额
     budget.take()
     return ImageContent(image_url=ImageUrl(url=url))
 
@@ -359,7 +359,7 @@ async def expand_media_in_messages(
 
     只含占位符以外的消息原样复用，不做多余拷贝。
     """
-
+    #  倒序展开以保证"最近的图片优先"拿到预算，最后再翻回原始顺序
     expanded: list[CONTENT_LIST_TYPE_ITEM] = []
     for message in reversed(list(messages)):
         parts = _iter_content_parts(message)
@@ -393,7 +393,7 @@ async def expand_media_in_content(
     ]
 
 
-
+#  写路径：图片内容 -> 占位符（纯函数）
 
 
 async def ingest_tool_media(result: TOOL_RESULT_CONTENT) -> None:
@@ -408,7 +408,7 @@ async def ingest_tool_media(result: TOOL_RESULT_CONTENT) -> None:
             cfg.max_image_height,
         )
     except Exception:
-
+        #  配置尚未就绪时按不限制处理，体积闸仍由 store_media 兜底
         limit_kb, max_width, max_height = 0, 0, 0
     for index, part in enumerate(result):
         if not isinstance(part, ImageContent):
@@ -437,7 +437,7 @@ async def ingest_tool_media(result: TOOL_RESULT_CONTENT) -> None:
         if media_id is None:
             result[index] = TextContent(text=_TOOL_MEDIA_REJECTED_TEXT)
             continue
-
+        #  URL 换成归一化后的字节，折叠时的哈希才与入库行一致
         encoded = base64.b64encode(normalized.raw).decode("ascii")
         result[index] = ImageContent(
             image_url=ImageUrl(url=f"data:{normalized.mime};base64,{encoded}")
@@ -497,7 +497,7 @@ def fold_media_in_messages(messages: Iterable[CONTENT_LIST_TYPE_ITEM]) -> None:
                 changed = True
                 continue
             if url is not None and url.startswith("data:"):
-
+                #  解析不了就不能把 base64 留在历史里
                 replaced.append(TextContent(text=_TOOL_MEDIA_REJECTED_TEXT))
                 changed = True
                 continue
@@ -506,7 +506,7 @@ def fold_media_in_messages(messages: Iterable[CONTENT_LIST_TYPE_ITEM]) -> None:
             message.content = replaced
 
 
-
+#  钩子图片注入
 
 
 async def inject_image(
@@ -563,7 +563,7 @@ async def inject_image(
     return True
 
 
-
+#  上下文记录
 
 
 async def append_context_record(
@@ -584,7 +584,7 @@ async def append_context_record(
     """
     if not config_manager.config.context.enable or not content.strip():
         return
-
+    #  “计数 -> 淘汰最旧 -> 插入” 需要串行化，否则并发写入会多删或少删
     async with _lock_for(f"record:{uni_id}"):
         async with get_session() as session:
             session.add(
@@ -597,7 +597,7 @@ async def append_context_record(
                     media_ids=(json.dumps(list(media_ids)) if media_ids else None),
                 )
             )
-
+            #  触发 autoflush，让本次新增记录参与条数上限淘汰
             await _prune_records_for_session(
                 session, uni_id, config_manager.config.context.max_records
             )
@@ -631,7 +631,7 @@ async def read_context_entries(
 ) -> list[ContextEntry]:
     """读取指定会话最近的上下文记录，按时间正序返回。"""
     cfg = config_manager.config.context
-
+    #  ``read_context_limit`` 同时是默认值与上限，这里对任何调用者再夹一次
     limit = max(1, min(limit, cfg.read_context_limit))
     stmt = select(ContextRecord.content, ContextRecord.media_ids).where(
         ContextRecord.uni_id == uni_id
@@ -658,7 +658,7 @@ async def read_context_records(
     ]
 
 
-
+#  淘汰（条数上限 + TTL）
 
 
 async def _prune_records_for_session(

@@ -81,12 +81,13 @@ from amrita_core.types.memory import MemoryModel
 from amrita_core.usage import SessionUsageProxy
 from amrita_core.utils import get_current_datetime_timestamp
 
-from .chat_libs import ChatManager, chat_manager
+from .base import BaseChatManager
+from .chat_libs import chat_manager
 from .chat_obj_meta import ChatObjectMeta
 
 RESPONSE_CALLBACK_TYPE = Callable[[RESPONSE_TYPE], Awaitable[Any]] | None
 
-
+# Type vars
 FUNC_RET_T = TypeVar("FUNC_RET_T")
 
 
@@ -116,40 +117,40 @@ class ChatObject:
     **don't** add a method or property on ChatObject.
     """
 
+    # Identity
+    _s_id: str  # Temporary session ID if assigned `session_id`
 
-    _s_id: str
-
-
+    # Timing
     end_at: datetime | None
-    last_call: datetime
-    now_calling: str | None
+    last_call: datetime  # Last internal function call time
+    now_calling: str | None  # currently calling function name
 
-
+    # IO-Stream
     io_stream: SuspendObjectStream[RESPONSE_TYPE]
 
+    # Runtime State
+    _is_running: bool  # Whether it is running
+    _is_done: bool  # Whether it has completed
+    _task: Task[None]  # (lateinit) set on runtime
+    _err: BaseException | None  # Exception in runtime
 
-    _is_running: bool
-    _is_done: bool
-    _task: Task[None]
-    _err: BaseException | None
-
-
+    # Args for DI system
     _hook_args: tuple[Any, ...]
     _hook_kwargs: dict[str, Any]
     tool_judgment_context: str
     _raised_exc: tuple[type[BaseException], ...]
 
-
+    # Workflow / Interpreter
     _workflow: NodeComposeRendered
     _interpreter: WorkflowInterpreter
     _middleware: (
         Callable[[Self], Awaitable[Any]] | None
-    )
+    )  # Middleware for the whole workflow, will be set in __init__.
 
+    # ChatObject temp storage
+    _chatman: BaseChatManager
 
-    _chatman: ChatManager
-
-
+    # DI context references — component nodes read/write these via extra_args type injection
     _di_ability: AbilityState
     _di_memory: MemoryContext
     _di_working: WorkingState
@@ -197,7 +198,7 @@ class ChatObject:
         preset: ModelPreset | None = None,
         *,
         backend: BackendSlots | None = None,
-        chat_man: ChatManager | None = None,
+        chat_man: BaseChatManager | None = None,
         train_template: Template = DEFAULT_TEMPLATE,
         io_stream: SuspendObjectStream[RESPONSE_TYPE] | None = None,
         jinja2_vars: dict[str, Any] | None = None,
@@ -222,8 +223,9 @@ class ChatObject:
             preset: Preset used for this call. Defaults to None (resolved at runtime).
             backend: Backend slots for memory and ability I/O. Defaults to
                 LegacyBackend for both slots.
-            chat_man: ChatManager that ChatObject will be bound to.
-                Defaults to the global ChatManager.
+            chat_man: Manager that owns this chat object's lifecycle.
+                Any :class:`BaseChatManager` subclass; defaults to the global
+                :class:`ChatManager` instance.
             train_template: Jinja2 template used to format the system message.
             io_stream: External SuspendObjectStream instance.
                 If None, a new one is created automatically.
@@ -243,7 +245,7 @@ class ChatObject:
                 fetch/commit operations are performed.
             workflow: Pre-rendered workflow to be executed.
         """
-
+        # Init runtime fields
         self._err = None
         self._is_done = False
         self._is_running = False
@@ -252,16 +254,16 @@ class ChatObject:
         self._raised_exc = exception_ignored if not exc_ignored_disabled() else ()
         self.last_call = datetime.now(utc)
 
-
+        # initialize iostream
         self.io_stream = io_stream or SuspendObjectStream()
 
-
+        # Validate session_id
         if not session_id:
             raise ValueError("session_id must be provided")
         self._s_id = session_id
         if workflow and archived_nodes:
             raise ValueError("Cannot provide both workflow and archived_nodes")
-
+        # Resolve locals (no longer stored directly on ChatObject)
         _stream_id = uuid4().hex
         _timestamp = get_current_datetime_timestamp()
         _time = datetime.now(utc)
@@ -278,15 +280,17 @@ class ChatObject:
         _strategy = agent_strategy
         _bke_opt = backend_options or DatabackendOptions()
 
-        self._chatman = chat_man or chat_manager
-
+        # Identity check on purpose: a manager may legitimately be falsy
+        # (e.g. ``__len__`` over an empty table) and must not be replaced.
+        self._chatman = chat_manager if chat_man is None else chat_man
+        # Hook args
         hook_kwargs = hook_kwargs or {}
         self._hook_kwargs = hook_kwargs
         self._hook_args = hook_args
         self.tool_judgment_context = tool_judgment_context
         self._middleware = middleware
 
-
+        # DI context objects — passed via extra_args for type-based injection
         self._di_session = SessionMetadata(
             stream_id=_stream_id,
             session_id=self._s_id if hasattr(self, "_s_id") else "",
@@ -315,7 +319,7 @@ class ChatObject:
         self._di_agent = StrategyPayload(strategy=_strategy)
         self._di_opt = _bke_opt
 
-
+        # Workflow system
         wkfl = None
         if archived_nodes is not None:
             wkfl = NodeCompose(*_workflow) >> archived_nodes
@@ -348,7 +352,7 @@ class ChatObject:
             extra_kwargs=hook_kwargs,
         )
 
-
+    #  Properties delegating to DI context
 
     @property
     def stream_id(self) -> str:
@@ -441,7 +445,7 @@ class ChatObject:
             object.__setattr__(self, "_di_memory", MemoryContext())
         self._di_memory.memory = val
 
-
+    # Dunder / Magic methods
 
     def __await__(self):
         """
@@ -464,13 +468,13 @@ class ChatObject:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ):
-        del exc_tb
+        del exc_tb  # This is unused
         if exc_type is not None:
             self._err = exc_val
         self.terminate()
         await self
 
-
+    # Monitoring
 
     @staticmethod
     def monitoring(func: Callable[..., Any]):
@@ -478,7 +482,7 @@ class ChatObject:
 
         @wraps(func)
         def inner(*args, **kwargs):
-            self: ChatObject = args[0]
+            self: ChatObject = args[0]  # This is Self
             self.last_call = datetime.now(utc)
             pev = self.now_calling
             self.now_calling = func.__name__
@@ -489,7 +493,7 @@ class ChatObject:
 
         return inner
 
-
+    # Public API
 
     @monitoring
     def begin(self) -> Self:
@@ -568,7 +572,7 @@ class ChatObject:
         """
         return ChatObjectMeta.model_validate(self, from_attributes=True)
 
-
+    # Entry point
 
     @monitoring
     async def _entry(self) -> None:
@@ -596,21 +600,14 @@ class ChatObject:
                 if self._di_resp.usage is not None:
                     self._di_resp.extra_usage = self._di_resp.usage.extra_total
                 try:
-                    await self.io_stream.set_queue_done()
+                    await self.io_stream.set_queue_done()  # Write a EOF to the queue
                 except TimeoutError:
                     logger.warning(
                         "Timeout while writing EOF to the queue, force overwrite."
                     )
                     self.io_stream._queue_done = True
                 self.end_at = datetime.now(utc)
-                self._chatman.running_chat_object_id2map.pop(self.stream_id, None)
-                if self._chatman.clean_obj(
-                    self.session_id, 10000
-                ):
-                    logger.warning(
-                        "Detected too many chat objects in session id `%s`! Please check if there are any memory leaks!",
-                        self.session_id,
-                    )
+                self._chatman.release(self)
                 logger.debug("Chat event processing completed")
 
         else:
@@ -618,7 +615,7 @@ class ChatObject:
                 f"ChatObject of {self.stream_id} is already running or done"
             )
 
-
+    # Private helpers
 
     def _prepare_send_messages(
         self,
@@ -636,15 +633,17 @@ class ChatObject:
         return messages
 
 
-
+#  Retained workflow nodes
 
 
 @Node(SuspendEnum.PRECOMPLE)
-async def _pre_runner(chat_obj: ChatObject):
-    wok = chat_obj._di_working
-    ab = chat_obj._di_ability
-    input_ctx = chat_obj._di_input
-    mem_ctx = chat_obj._di_memory
+async def _pre_runner(
+    chat_obj: ChatObject,
+    wok: WorkingState,
+    ab: AbilityState,
+    input_ctx: GeneralInput,
+    mem_ctx: MemoryContext,
+):
     assert wok.context_wrap is not None, "Context wrap must be built before pre-runner"
     assert mem_ctx.memory is not None, "Memory must be loaded before pre-runner"
     logger.debug(
@@ -734,12 +733,14 @@ def _prepare_strategy(
 
 
 @Node(SuspendEnum.COMPLE)
-async def _post_runner(chat_obj: ChatObject):
-    wok = chat_obj._di_working
-    ab = chat_obj._di_ability
-    input_ctx = chat_obj._di_input
-    mem_ctx = chat_obj._di_memory
-    resp = chat_obj._di_resp
+async def _post_runner(
+    chat_obj: ChatObject,
+    wok: WorkingState,
+    ab: AbilityState,
+    input_ctx: GeneralInput,
+    mem_ctx: MemoryContext,
+    resp: RespState,
+):
     assert wok.context_wrap is not None, "Context wrap must be set before post-runner"
     assert resp.response is not None, "Response must be set before post-runner"
     assert mem_ctx.memory is not None, "Memory must be loaded before post-runner"
@@ -779,24 +780,24 @@ async def _post_runner(chat_obj: ChatObject):
     logger.debug("Chat processing completed")
 
 
-
+# pre-compile workflows — component nodes + retained local nodes
 _single_call = SINGLE_STRATEGY_CALL(fallback_on_fail=False)
 
-
+# Legacy single-call agent loop (one ``single_execute`` per iteration).
 AGENT_BLOCK: NodeCompose = (
     AGENT_ENTRY.as_compose()
     >> WHILE(_single_call).ACTION(REACT_COUNTER)
     >> AGENT_POST_PROCESS
 )
 
-
+# Native step loop: one task iteration is one Step, driven by ``STEP_BODY``.
 STEP_AGENT_BLOCK: NodeCompose = (
     AGENT_ENTRY.as_compose()
     >> NATIVE_DO(STEP_BODY).WHILE(task_cond)
     >> AGENT_POST_PROCESS
 )
 
-
+# Strategy dispatch is workflow control flow, not Python: the agent block and the inline runner are two guarded branches, each skipped when its predicate is false. Normalize before compact so the summary reads text, and compact before rendering so the new summary reaches the system instruction of the request it was computed for.
 _workflow: NodeCompose = (
     LOAD_STATE.as_compose()
     >> NORMALIZE_MESSAGES
@@ -813,7 +814,7 @@ _workflow: NodeCompose = (
 )
 _workflow_rendered = _workflow.render()
 
-
+# Native step-loop variant: same outer shell, NATIVE_DO step loop inside.
 _step_workflow: NodeCompose = (
     LOAD_STATE.as_compose()
     >> NORMALIZE_MESSAGES

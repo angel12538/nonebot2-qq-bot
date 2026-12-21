@@ -28,23 +28,21 @@ if TYPE_CHECKING:
 class NoExceptionHandler(Exception):
     """Raised by strategies that intentionally do not handle exceptions."""
 
-    pass
-
 
 class _StrategyBase(ABC):
     """Shared execution logic for AgentStrategy and StrategyLikedObject, which
     differ only in how the context is injected (``__init__`` vs ``__call__``)."""
 
     tools_manager: MultiToolsManager
-    chat_object: ChatObject
+    chat_object: ChatObject  # lifecycle-manager handle, resolved from StrategyContext
     ctx: StrategyContext
 
-
+    # Set once the native-thinking-without-agentic-gateway warning has fired.
     _agentic_warned: bool = False
 
-
+    # Tool budget spent: later tool calls are refused instead of executed.
     _budget_exhausted: bool = False
-
+    # Rounds spent calling tools after the budget ran out.
     _refusal_rounds: int = 0
 
     @property
@@ -52,7 +50,7 @@ class _StrategyBase(ABC):
         """Whether the tool budget is spent and the run is winding down."""
         return self._budget_exhausted
 
-
+    # Convenience properties - prefer StrategyContext DI fields, fall back to chat_object for backward compatibility.
 
     @property
     def preset(self) -> ModelPreset:
@@ -105,13 +103,13 @@ class _StrategyBase(ABC):
             return self.chat_object._di_resp.usage
         return None
 
-
+    # _bind — populate runtime references from StrategyContext
 
     def _bind(self, ctx: StrategyContext) -> None:
         self.ctx = ctx
-
-        self.chat_object = ctx.chat_object
-
+        # ctx.chat_object may be None in new-style DI workflows
+        self.chat_object = ctx.chat_object  # pyright: ignore[reportAttributeAccessIssue]
+        # tools_manager: prefer ctx field, fallback to chat_object DI components
         if ctx.tools_manager is not None:
             self.tools_manager = ctx.tools_manager
         elif ctx.chat_object is not None:
@@ -235,8 +233,7 @@ class _StrategyBase(ABC):
             ) is None:
                 func_response = "(this tool returned no content)"
             return func_response
-        else:
-            raise RuntimeError("Received unexpected tool call")
+        raise RuntimeError("Received unexpected tool call")
 
     async def on_limited(self) -> None:
         """
@@ -283,7 +280,6 @@ class _StrategyBase(ABC):
 
     async def on_post_process(self) -> None:
         """Used to process after all steps are completed successfully"""
-        pass
 
     @classmethod
     @abstractmethod

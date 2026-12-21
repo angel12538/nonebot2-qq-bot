@@ -23,7 +23,7 @@ ABSTRACT_INSTRUCTION: str = """\
 用户输入 -> 直接输出摘要
 【格式结束】"""
 
-
+# train,memory,chatobj(ChatObject),config will be given to Jinja2
 PROMPT_TEMPLATE: str = """\
 【框架】
 {% if config.cookie.enable_cookie %}

@@ -67,7 +67,6 @@ def without_web_tool_history(messages: CONTENT_LIST_TYPE) -> CONTENT_LIST_TYPE:
     """从请求副本移除旧网页工具调用及其结果，保留同批其他工具。"""
     kept: list[CONTENT_LIST_TYPE_ITEM | None] = []
     results: dict[str, int] = {}
-
     for message in reversed(messages):
         if isinstance(message, ToolResult):
             results[message.tool_call_id] = len(kept)
@@ -93,10 +92,10 @@ def without_web_tool_history(messages: CONTENT_LIST_TYPE) -> CONTENT_LIST_TYPE:
 class SendMessageWrap(Iterable[CONTENT_LIST_TYPE_ITEM]):
     """Wrapper class for CONTENT_LIST_TYPE"""
 
-    train: Message[str]
-    memory: CONTENT_LIST_TYPE
+    train: Message[str]  # system message
+    memory: CONTENT_LIST_TYPE  # Messages without system message
     user_query: Message
-    end_messages: CONTENT_LIST_TYPE
+    end_messages: CONTENT_LIST_TYPE  # End messages
     history_summary: str
 
     def __init__(
@@ -121,7 +120,7 @@ class SendMessageWrap(Iterable[CONTENT_LIST_TYPE_ITEM]):
     @classmethod
     def validate_messages(cls, messages: CONTENT_LIST_TYPE) -> SendMessageWrap:
         train = messages[0]
-        if train.role != "system":
+        if train.role != "system":  # Fall back to match the first system message
             for idx, msg in enumerate(messages):
                 if msg.role == "system":
                     train = msg
@@ -186,7 +185,6 @@ class SendMessageWrap(Iterable[CONTENT_LIST_TYPE_ITEM]):
                     if message.tool_call_id not in pending_calls:
                         continue
                     pending_calls.remove(message.tool_call_id)
-
                     if (
                         not batch_has_images
                         and isinstance(message.content, list)
@@ -202,7 +200,6 @@ class SendMessageWrap(Iterable[CONTENT_LIST_TYPE_ITEM]):
 
             if len(kept) + image_rows <= limit:
                 return [self.train, *summary, *kept]
-
 
             oldest = 1 if recent[0] is self.user_query else 0
             del recent[oldest]

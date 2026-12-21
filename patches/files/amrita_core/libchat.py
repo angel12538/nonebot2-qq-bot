@@ -31,7 +31,7 @@ from amrita_core.hook.event import (
 from amrita_core.hook.exception import FallbackFailed
 from amrita_core.preset import PresetManager
 from amrita_core.usage import SessionUsageProxy
-from amrita_core.utils import _did_you_mean_hint
+from amrita_core.utils import did_you_mean_hint
 
 from .config import AmritaConfig, get_config
 from .tools.models import ToolChoice, ToolFunctionSchema
@@ -53,7 +53,7 @@ T = typing.TypeVar("T")
 
 RESPONSE_TYPE: typing.TypeAlias = str | MessageContent
 
-
+# Degrade reasons already warned about, so one reason does not flood every request.
 _DEGRADE_WARNED: set[tuple[str, str]] = set()
 
 
@@ -191,7 +191,6 @@ def _prepare_payload(
       The input already happened, so keeping the turn beats aborting it; the
       history in ``MemoryModel`` keeps its blocks for a stronger adapter later.
     """
-
     messages = [
         message.model_copy(update={"summary_source_at": None})
         if isinstance(message, Message) and message.summary_source_at is not None
@@ -434,9 +433,9 @@ def _apply_thinking_filter(
                             )
                     else:
                         new_value = None
-
+            # "optional" -> no-op (keep original value)
         if new_value is not m.reasoning_content:
-
+            # Shallow copy so the original object keeps its reasoning_content.
             copy = m.model_copy(deep=False)
             copy.reasoning_content = new_value
             validated_messages[idx] = copy
@@ -461,7 +460,7 @@ async def _call_with_reflection(
 
     if not adapter_class:
         raise ValueError(
-            f"Undefined protocol adapter: {preset.protocol}. {_did_you_mean_hint(preset.protocol, list(AdapterManager().get_adapters().keys()))}"
+            f"Undefined protocol adapter: {preset.protocol}. {did_you_mean_hint(preset.protocol, list(AdapterManager().get_adapters().keys()))}"
         )
     debug_log(
         f"Using adapter {adapter_class.__name__} to handle protocol {preset.protocol}"
@@ -480,7 +479,6 @@ async def _call_with_reflection(
 async def _fire_fallback(
     preset: ModelPreset,
     exc: BaseException,
-    config: AmritaConfig,
     term: int,
     ctx_factory: Callable[[ModelPreset, BaseException, int], FallbackContext],
 ) -> ModelPreset:
@@ -493,7 +491,6 @@ async def _fire_fallback(
     Args:
         preset: The preset that just failed.
         exc: The exception that caused the failure.
-        config: Config providing ``llm.max_fallbacks`` / ``llm.max_retries``.
         term: Current attempt number (starting from 1).
         ctx_factory: Builds the concrete ``FallbackContext`` subclass for the
             failing gateway call (completion / tools / embedding).
@@ -536,12 +533,12 @@ async def _with_preset_fallback(
             return await attempt(preset)
         except Exception as e:  # noqa: PERF203 -- fallback loop must retry on failure
             if isinstance(e, UnsupportedContentError):
-
+                # A capability gap is not a transport failure, so do not spend the fallback budget.
                 raise
             logger.warning(
                 f"Because of `{e!s}`, LLM request failed, retrying ({i}/{config.llm.max_fallbacks})..."
             )
-            preset = await _fire_fallback(preset, e, config, i, ctx_factory)
+            preset = await _fire_fallback(preset, e, i, ctx_factory)
     raise FallbackFailed("Max preset fallbacks retries exceeded.")
 
 
@@ -593,7 +590,7 @@ async def tools_caller(
         validated = _validate_msg_list(
             messages, thinking_config=current_preset.thinking_config
         )
-
+        # Re-negotiate per attempt: fallback may switch to a preset with another protocol.
         payload = _prepare_payload(validated, current_preset)
 
         async def _call_tools(
@@ -662,7 +659,7 @@ async def call_completion(
             AsyncGenerator[COMPLETION_RETURNING, typing.Any],
         ]:
             if (
-                "text-gen" != adapter.get_type()
+                adapter.get_type() != "text-gen"
                 and "text-gen" not in adapter.get_type()
             ):
                 raise ValueError(
@@ -672,7 +669,7 @@ async def call_completion(
                 [(i.model_dump()) for i in payload], **kwargs
             )
 
-
+        # Call adapter to get chat response
         response = await _call_with_reflection(current_preset, _call_api, config)
         is_thinking = False
         async for resp in _traced_stream(response(), "回复", current_preset, payload):
@@ -706,10 +703,10 @@ async def call_completion(
             return
         except Exception as e:  # noqa: PERF203 -- fallback loop must retry the stream on failure
             if emitted:
-
+                # Chunks already reached the caller; a retry would stack a second answer.
                 raise
             if is_context_overflow_error(e):
-
+                # Another preset cannot shrink the request, so surface it instead of burning the whole fallback budget on it.
                 raise ContextOverflowError(str(e)) from e
             logger.warning(
                 f"Because of `{e!s}`, LLM request failed, retrying ({i}/{config.llm.max_fallbacks})..."
@@ -717,7 +714,6 @@ async def call_completion(
             preset = await _fire_fallback(
                 preset,
                 e,
-                config,
                 i,
                 lambda p, exc, term: CompletionFallbackContext(
                     p, exc, config, messages, term
@@ -779,7 +775,7 @@ async def agentic_call_completion(
                     " agentic_call_api"
                 )
             if (
-                "text-gen" != adapter.get_type()
+                adapter.get_type() != "text-gen"
                 and "text-gen" not in adapter.get_type()
             ):
                 raise ValueError(
@@ -825,10 +821,10 @@ async def agentic_call_completion(
             return
         except Exception as e:  # noqa: PERF203 -- fallback loop must retry the stream on failure
             if emitted:
-
+                # Chunks already reached the caller; a retry would stack a second answer.
                 raise
             if isinstance(e, (NotImplementedError, UnsupportedContentError)):
-
+                # Not a provider failure: swapping presets cannot add support.
                 raise
             if is_context_overflow_error(e):
                 raise ContextOverflowError(str(e)) from e
@@ -838,7 +834,6 @@ async def agentic_call_completion(
             preset = await _fire_fallback(
                 preset,
                 e,
-                config,
                 i,
                 lambda p, exc, term: CompletionFallbackContext(
                     p, exc, config, messages, term
@@ -893,7 +888,7 @@ async def call_embedding(
         async def _call_embed(
             adapter: ModelAdapter,
         ) -> Sequence[EmbeddingChunk]:
-            if "embed" != adapter.get_type() and "embed" not in adapter.get_type():
+            if adapter.get_type() != "embed" and "embed" not in adapter.get_type():
                 raise ValueError(
                     f"Model adapter {adapter.get_type()} does not support embedding"
                 )

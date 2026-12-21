@@ -47,7 +47,7 @@ from .main import app
 logger = logging.getLogger(__name__)
 
 
-
+# 级别 -> (icon_color, icon)，与 LoggingEvent.color/icon 保持一致
 _LEVEL_META: dict[str, tuple[str, str]] = {
     "WARNING": ("yellow", "exclamation-triangle"),
     "ERROR": ("red", "bug"),
@@ -69,9 +69,9 @@ SnapshotProvider = Callable[
 class ChannelHub:
     def __init__(self) -> None:
         self._subscribers: dict[str, set[WebSocket]] = {}
-
+        # 每个 WS 的发送锁：广播与回放可能并发 send_json，不加锁会让 FastAPI 并发发送抛错并导致无限重连
         self._locks: dict[WebSocket, asyncio.Lock] = {}
-
+        # 已声明的频道 -> 快照提供者（None 表示无快照）
         self._channels: dict[str, SnapshotProvider | None] = {}
 
     def register_channel(
@@ -204,7 +204,7 @@ async def _broadcast(channel: str, data: dict) -> None:
 def _system_payload() -> dict:
     usage = calculate_system_usage()
     return {
-        "status": "online",
+        "status": "online",  # 具体状态由 bot 频道负责
         "cpu_usage": usage.get("cpu_usage"),
         "memory_usage": usage.get("memory_usage"),
         "disk_usage": usage.get("disk_usage"),
@@ -290,12 +290,12 @@ class _LogSink:
             "icon_color": color,
             "icon": icon,
         }
-
+        # deque 的 append/popleft 原子：sink 写、dispatcher 读安全；队列首次 WS 连接才创建，之前日志只落 jsonl
         if _pending_logs is not None:
             _pending_logs.append(item)
-
+        # 持久化到文件（sink 在 loguru 后台线程执行，同步写即可）
         _append_log_file(level, record["message"], item["time"])
-
+        # 线程安全唤醒事件循环
         if _main_loop is not None and _wake is not None:
             _main_loop.call_soon_threadsafe(_wake.set)
 
@@ -305,7 +305,7 @@ _wake: asyncio.Event | None = None
 _main_loop: asyncio.AbstractEventLoop | None = None
 _sink_id: int | None = None
 
-
+# jsonl 临时文件持久化（本次启动完整日志，永不丢弃；每次启动删除重建）；懒加载，句柄首次写入才打开
 
 _log_path: Path | None = None
 _file_lock = threading.Lock()
@@ -321,7 +321,7 @@ def _init_log_file() -> None:
     log_dir = Path(get_amrita_config().log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     _log_path = log_dir / "realtime.jsonl"
-
+    # 启动即删除：只保留本次启动的日志
     _log_path.unlink(missing_ok=True)
 
 
@@ -344,7 +344,7 @@ def _append_log_file(level: str, payload: str, time_str: str) -> None:
             _file_handle.write(line + "\n")
             _file_handle.flush()
     except Exception:
-
+        # 失败不阻塞实时日志流（sink 线程内），留 debug 线索；此处用 stdlib logging 不经 loguru sink，不会递归
         logger.debug("写入实时日志文件失败", exc_info=True)
 
 
@@ -362,7 +362,7 @@ def _install_log_capture() -> None:
     _sink_id = nonebot.logger.add(_LogSink(), level="INFO", enqueue=True)
 
 
-
+# 模块加载即安装：保证「本次启动以来」的完整日志都在内存窗口 + jsonl 文件里
 _install_log_capture()
 
 
@@ -377,7 +377,7 @@ async def _system_channel_snapshot() -> dict:
     return {"channel": "system", "data": _system_payload()}
 
 
-
+# 内置频道：bot/system 订阅时立即推当前状态，否则新订阅者要等下一次广播；logs 走 tail 回放
 hub.register_channel("system", _system_channel_snapshot)
 hub.register_channel("bot", _bot_channel_snapshot)
 hub.register_channel("logs")
@@ -414,11 +414,11 @@ async def _read_log_tail(limit: int) -> list[dict[str, Any]]:
             try:
                 items.append(json.loads(line))
             except json.JSONDecodeError:
-
+                # 尾部块边界处的半行是并发追加的正常现象，静默跳过；其他 JSON 损坏由外层兜底记录
                 continue
         return items[-limit:]
     except Exception:
-
+        # 文件被删除/IO 错误等：不打断订阅流程，留 debug 线索便于排查
         logger.debug("读取实时日志尾部失败", exc_info=True)
         return []
 
@@ -452,7 +452,7 @@ async def _send_log_replay(
         batch: list[dict[str, Any]] = []
         for item in await _read_log_tail(limit):
             if is_subscribed is not None and not is_subscribed():
-                return
+                return  # 已退订 logs：停止回放（未发送的批次直接丢弃）
             level = item.get("level", "INFO")
             color, icon = _LEVEL_META.get(level, ("blue", "code"))
             batch.append(
@@ -470,12 +470,12 @@ async def _send_log_replay(
             if len(batch) >= cfg.log_replay_batch:
                 await _flush_replay_batch(ws, batch)
                 batch = []
-
+                # 让出事件循环：实时日志（dispatcher）在锁队列中优先发送
                 await asyncio.sleep(0)
         if batch:
             await _flush_replay_batch(ws, batch)
     except Exception:
-
+        # 连接断开/发送失败：静默结束，不产生未捕获异常告警
         logger.debug("日志回放中断", exc_info=True)
 
 
@@ -505,12 +505,12 @@ async def _ensure_loops() -> None:
     global _started, _pending_logs
     if _started:
         return
-
+    # 待广播队列依赖配置（maxlen），只能在事件循环里异步初始化；失败不置 _started，下次连接可重试
     if _pending_logs is None:
         cfg = await data_manager.safe_get_config()
         _pending_logs = deque(maxlen=cfg.log_pending_max)
     _started = True
-
+    # 不再调用 _install_log_capture()：sink 在模块加载时已安装，重复安装会重建 jsonl 导致本次启动日志丢失
     _spawn_background(_system_loop())
     _spawn_background(_bot_loop())
     _spawn_background(_log_dispatcher())
@@ -536,7 +536,7 @@ async def _on_ws_config_reloaded(cfg: WsConfig) -> None:
     _rebuild_pending_logs(cfg)
 
 
-
+# 注册重载钩子：修改配置文件后自动按新 log_pending_max 重建队列
 register_ws_config_reload_hook(_on_ws_config_reloaded)
 
 
@@ -545,7 +545,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket 端点：先认证，再按订阅推送。"""
     await ws.accept()
 
-
+    # Origin 校验（防跨站 WebSocket 劫持：精确同源，跨源查白名单）
     cfg = await data_manager.safe_get_config()
     if not _origin_allowed(
         ws.headers.get("origin"), ws.headers.get("host"), ws.url.scheme, cfg
@@ -553,7 +553,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         await ws.close(code=1008, reason="Origin 不被允许")
         return
 
-
+    # Cookie 认证（WebSocket 无法重定向，直接关闭）
     token = ws.cookies.get(TOKEN_KEY)
     if not await _token_valid(token):
         await ws.close(code=4401, reason="未授权")
@@ -565,19 +565,19 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     try:
         while True:
             cfg = await data_manager.safe_get_config()
-
+            # 配置 ≤0 视为「不复检」：timeout 置 None 永久等待，避免 0/负值导致每次迭代立即超时空转
             timeout = cfg.auth_check_interval if cfg.auth_check_interval > 0 else None
             try:
                 raw = await asyncio.wait_for(ws.receive_json(), timeout=timeout)
             except asyncio.TimeoutError:
-
+                # 周期性复检登录态：登出/token 过期后断开挂机连接
                 if not await _token_valid(token):
                     await ws.close(code=4401, reason="未授权")
                     return
                 continue
             action = raw.get("action")
             if action == "subscribe":
-
+                # 前端可控制日志回放条数：{"action":"subscribe","channels":["logs"],"opts":{"logs":{"limit":N}}}
                 cfg = await data_manager.safe_get_config()
                 opts = raw.get("opts") or {}
                 logs_opts = opts.get("logs") or {}
@@ -589,7 +589,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 for ch in raw.get("channels", []):
                     if hub.has_channel(ch):
                         if ch == "logs" and ch not in channels:
-
+                            # 首次订阅 logs：后台回放本次启动最后 logs_limit 条（tail 语义）；同步发送会阻塞订阅循环并占锁
                             _spawn_background(
                                 _send_log_replay(
                                     ws,
@@ -598,7 +598,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                                 )
                             )
                         elif ch not in channels:
-
+                            # 首次订阅其他频道：立即推当前状态快照，避免新订阅者要等下一次变化；无快照的频道跳过
                             snapshot = await hub.snapshot(ch)
                             if snapshot is not None:
                                 await _send_json_locked(ws, snapshot)

@@ -60,7 +60,6 @@ def _review_blocks(label: str, content: USER_INPUT) -> list[Content]:
     if isinstance(content, str) or content is None:
         entry = {"区域": label, "文本": content or ""}
         return [TextContent(text=json.dumps(entry, ensure_ascii=False))]
-
     blocks: list[Content] = [TextContent(text=json.dumps({"区域": label}, ensure_ascii=False))]
     for block in content:
         if isinstance(block, TextContent):
@@ -79,7 +78,6 @@ def _review_messages(
     if not settings.report_exclude_context:
         recent: CONTENT_LIST_TYPE = []
         for message in reversed(context.get_memory()):
-
             if (
                 isinstance(message, ToolResult)
                 and message.name in {"search_web", "fetch_url"}
@@ -144,7 +142,6 @@ async def text_check(
     logger.info("开始内容检查")
     messages = _review_messages(event.get_context_messages(), settings)
     preset = await resolve_preset()
-
     response = await tools_caller(messages, [tool], preset=preset)
     verdict = _report_verdict(response.tool_calls)
     if verdict is None:

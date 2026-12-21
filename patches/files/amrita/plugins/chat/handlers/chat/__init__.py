@@ -20,7 +20,7 @@ from amrita_core import debug_log, logger
 from amrita_core.base.backend import BackendSlots
 from amrita_core.chatmanager import ChatObject as CoreChatObject
 from amrita_core.chatmanager.chat_object import DatabackendOptions
-from amrita_core.types import USER_INPUT, Content, Message, ToolResult
+from amrita_core.types import USER_INPUT, Content, Message, SendMessageWrap, ToolResult
 from amrita_sense.hook.exception import MatcherException as ChatException
 from amrita_sense.hook.matcher import MatcherFactory
 from nonebot import get_driver
@@ -30,6 +30,7 @@ from nonebot.exception import MatcherException, NoneBotException, ProcessExcepti
 from nonebot.matcher import Matcher
 from nonebot_plugin_amrita.memory import CachedUserDataRepository, MemorySchema
 
+from amrita.platform.shim import envelope_from
 from amrita.plugins.chat.backends import ChatMemoryBackend, NoopAbilityBackend
 from amrita.plugins.chat.config import config_manager
 from amrita.plugins.chat.events import ChatEntryEvent, ChatRequestEvent
@@ -48,14 +49,16 @@ from amrita.plugins.chat.utils.context_store import (
 )
 from amrita.plugins.chat.utils.context_vars import current_uni_id
 from amrita.plugins.chat.utils.debounce import collect_batch
-from amrita.plugins.chat.utils.lock import get_group_lock, get_private_lock
+from amrita.plugins.chat.utils.functions import is_card_only_message
+from amrita.plugins.chat.utils.lock import get_session_lock
 from amrita.plugins.chat.utils.preset import is_multimodal_enabled, resolve_preset
 from amrita.plugins.chat.utils.sql import get_uni_user_id
 
+from .adapter_retry import make_adapter_retry_middleware, root_adapter_error
 from .lock import get_pending_mode_strategy
 from .message import build_user_input_safe, merge_user_inputs
 from .recovery import RecoveryResult, try_panic_recover
-from .strategy import build_workflow, select_agent_strategy
+from .strategy import AgentRunAborted, build_agent_strategy, build_workflow
 from .streaming import StreamSession
 from .usage import record_usage
 
@@ -121,30 +124,36 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         if prefix.strip()
     ):
         matcher.skip()
+    if is_card_only_message(event.get_message()):
+        matcher.skip()
     session_id = get_uni_user_id(event)
     config = config_manager.config
     cudr = CachedUserDataRepository()
-    _trace_t0 = _time.time()
+    _trace_t0 = _time.time()  # 本地补丁：对话追踪的起点
 
-
+    #  防抖：静默窗口内同一会话同一用户的多条消息合并成一次请求（窗口 <=0 时关闭）
     debounce_window: float = config.function.chat_debounce_window
     events: list[MessageEvent] = [event]
     if debounce_window > 0:
-        batch = await collect_batch(
-            event,
-            matcher,
-            debounce_window,
-            max_messages=config.function.chat_debounce_max_messages,
-            max_wait=config.function.chat_debounce_max_wait,
-        )
-        if batch is None:
-            return
-        events = batch
+        env = envelope_from(event, bot)
+        if env is not None:
+            batch = await collect_batch(
+                env,
+                matcher,
+                debounce_window,
+                max_messages=config.function.chat_debounce_max_messages,
+                max_wait=config.function.chat_debounce_max_wait,
+            )
+            if batch is None:
+                return
+            events = [
+                item.raw for item in batch if isinstance(item.raw, MessageEvent)
+            ] or [event]
 
-
+    #  阶段 1：加载 memory 与会话管理
     is_group: bool = isinstance(event, GroupMessageEvent)
 
-
+    #  扩展点：接消息前的观察/否决钩子（cancel() 终止本次对话），批次内每条各自派发，被否决的单独剔除
     approved: list[MessageEvent] = []
     for ev in events:
         entry_event = ChatEntryEvent(
@@ -169,15 +178,19 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     )
     data = memory.memory_json
 
-
+    #  清理异常 content（Core 1.4 起 ToolResult 也可能携带内容块列表）并剔除历史空 assistant 消息
+    cleaned_messages = []
     for mem in data.messages:
-        if not isinstance(mem, (Message, ToolResult)):
+        if isinstance(mem, (Message, ToolResult)) and not (
+            mem.content is None or isinstance(mem.content, str)
+        ):
+            mem.content = [i for i in mem.content if isinstance(i, Content)]
+        if ChatMemoryBackend._is_empty_assistant_message(mem):
             continue
-        if mem.content is None or isinstance(mem.content, str):
-            continue
-        mem.content = [i for i in mem.content if isinstance(i, Content)]
+        cleaned_messages.append(mem)
+    data.messages = cleaned_messages
 
-
+    # 会话超时 / 继续恢复
     await SessionManager(
         event=event,
         data=data,
@@ -187,16 +200,15 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         config=config,
         events=events,
     ).manage()
+    # manage() 内部可能调用 matcher.finish() 抛出 FinishedException
 
-
-
+    #  阶段 2：合成消息（每条各自成段再合并为用户输入），单条失败返回 None 并被过滤
     built = [await build_user_input_safe(ev, bot) for ev in events]
     parts = [part for part in built if part is not None]
     if not parts:
         return
     final_content: USER_INPUT = merge_user_inputs(parts)
     debug_log(f"合成消息完成，共 {len(parts)}/{len(events)} 条")
-
 
     try:
         from amrita_core import TextContent
@@ -213,10 +225,10 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     except Exception as e:
         logger.warning(f"未读预览附加失败，本次不附带：{e!r}")
 
-
+    #  多模态能力同时受预设与 AmritaCore 全局开关约束，只按其中一个判断会错配
     multimodal = await is_multimodal_enabled()
 
-
+    #  展开只做一次且只作用于副本（共享缓存全程只有占位符）；本轮输入优先展开，图片配额先给新图
     media_budget = MediaExpandBudget(config.context.max_images_per_request)
     final_content = await expand_media_in_content(
         final_content, multimodal=multimodal, budget=media_budget
@@ -226,13 +238,13 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         memory_view.messages, multimodal=multimodal, budget=media_budget
     )
 
+    #  阶段 3：构建策略与 prompt
+    strategy = build_agent_strategy(config.llm)
 
-    strategy = select_agent_strategy(config.llm.agent_strategy)
-
-
+    # 构建定制化的 system prompt（与 /compact、/session info 共用同一构建逻辑）
     train_dict, tool_context = await build_chat_prompts(event, memory, config)
 
-
+    #  扩展点：请求构建完成后的改写钩子（user_input 与 train 均可在钩子中替换）
     request_event = ChatRequestEvent(
         event=event,
         matcher=matcher,
@@ -245,13 +257,19 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     final_content = request_event.user_input
     train_dict = request_event.train
 
-
+    #  阶段 4：创建 ChatObject
     ctx: AmritaBotContext = {
         "matcher": matcher,
         "bot": bot,
         "event": event,
         "bot_config": config_manager.config,
     }
+    stream: StreamSession | None = None
+
+    def _reset_stream_attempt() -> None:
+        if stream is not None:
+            stream.reset_attempt()
+
     chat: CoreChatObject = CoreChatObject(
         train=train_dict,
         user_input=final_content,
@@ -263,6 +281,11 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         exception_ignored=(ProcessException, MatcherException),
         agent_strategy=strategy,
         workflow=build_workflow(config.llm.agent_workflow),
+        middleware=make_adapter_retry_middleware(
+            matcher,
+            config.llm.adapter_retry_max,
+            on_retry=_reset_stream_attempt,
+        ),
         chat_man=bot_chat_manager,
         backend=BackendSlots(
             NoopAbilityBackend(),
@@ -270,17 +293,16 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         ),
         backend_options=DatabackendOptions(
             skip_mcp_fetch=True,
-
+            # skip_tools_fetch 保持默认 False：由数据后端 load_tools 注入 faskill Skills 工具池
             skip_tools_fetch=False,
         ),
     )
-
 
     _trace = _trace_begin(events, session_id, _trace_t0, _trace_t_batch, train_dict, final_content)
     _trace_t_built = _time.time()
     _trace_err: BaseException | None = None
 
-
+    #  阶段 5：设置回调并启动
     stream = StreamSession(
         matcher,
         bot,
@@ -290,11 +312,9 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         notify_sec=config.session.session_long_running_notify_seconds,
         is_group=is_group,
     )
-    lock = (
-        get_group_lock(event.group_id) if is_group else get_private_lock(event.user_id)
-    )
+    lock = get_session_lock(session_id)
 
-
+    #  TODO(review #326): interactive 模式下 handle_locked 只转发批首文本，批次内其余消息会丢
     if await get_pending_mode_strategy(config.function.chat_pending_mode).handle_locked(
         lock=lock,
         matcher=matcher,
@@ -314,12 +334,31 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
                 if _trace:
                     _trace.mark("运行", "拿到会话锁，开始运行", since=_trace_t_built)
 
-
+                #  私聊模式后台超时监控：Agent 工作时间超过阈值仍未返回时提示用户如何终止任务
                 stream.start_monitor()
                 token = current_uni_id.set(session_id)
                 try:
                     async with chat.begin():
                         await chat
+                except AgentRunAborted as e:
+                    # 仅适配器重试耗尽才在会话锁内提交部分进度，非适配器失败继续走 panic 恢复
+                    if (
+                        e.context_snapshot is not None
+                        and root_adapter_error(e) is not None
+                    ):
+                        committed = await _commit_partial_progress(
+                            chat, e.context_snapshot
+                        )
+                        await matcher.send(
+                            "❌ 请求失败。（上下文已保存）"
+                            if committed
+                            else "❌ 请求失败。（上下文已回滚）"
+                        )
+                        logger.opt(exception=e, colors=True, raw=True).warning(
+                            "适配器请求重试耗尽，本轮终止"
+                        )
+                        return
+                    raise
                 finally:
                     current_uni_id.reset(token)
                     await stream.stop_monitor()
@@ -327,7 +366,7 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
                 stream.mark_received()
                 await stream.send_final()
         finally:
-
+            # 兜底：异常时清理 pending
             if chat in pending_chatobj[session_id]:
                 pending_chatobj[session_id].remove(chat)
 
@@ -339,21 +378,52 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         if isinstance(e, CancelledError):
             return
 
-
+        # Panic-Recover：触发事件让外部处理器决定是否恢复；恢复成功继续剩余管线（含 COMMIT_MEMORY）
         result = await try_panic_recover(chat, e, config)
         if result is RecoveryResult.RECOVERED:
-
+            # 恢复成功：走正常收尾（send_final；usage 统计由外层 finally 完成）
             stream.mark_received()
             await stream.send_final()
             return
         if result is RecoveryResult.ABANDONED:
             return
 
-        await matcher.send("出错了稍后试试吧（错误已反馈）")
-        logger.opt(exception=e, colors=True, raw=True).exception(
-            "程序发生了未捕获的异常"
-        )
+        if isinstance(e, AgentRunAborted):
+            # 配置禁止回退：明确告诉用户本轮已终止，而不是悄悄换一段纯对话
+            await matcher.send("💥 Agent运行终止（错误已反馈）")
+            logger.opt(exception=e, colors=True, raw=True).warning(
+                "Agent 运行失败且已禁用失败回退，本轮终止"
+            )
+        else:
+            await matcher.send("出错了稍后试试吧（错误已反馈）")
+            logger.opt(exception=e, colors=True, raw=True).exception(
+                "程序发生了未捕获的异常"
+            )
     finally:
         if _trace:
             _trace.end(_trace_err)
         await record_usage(chat, event, cudr)
+
+
+async def _commit_partial_progress(
+    chat: CoreChatObject, snapshot: SendMessageWrap
+) -> bool:
+    """重试耗尽后把失败前的工作上下文提交到记忆，保留进度而非全部丢弃。
+
+    快照里是本轮用户消息 + 已完成的工具轮次（孤儿 tool 结果由 Core 的
+    提交路径过滤）。``LOAD_STATE`` 已加载的 ``MemoryModel`` 换掉 messages
+    后原样提交，usage / billing 等字段不受影响。
+
+    Returns:
+        是否成功提交；``chat.data`` 未就绪或提交异常时返回 False 并记录日志。
+    """
+    try:
+        memory = chat.data.model_copy()
+        memory.messages = snapshot.unwrap(True)
+        await chat.slot.memory.commit_memory(chat.session_id, memory)
+    except Exception as e:
+        logger.opt(exception=e, colors=True, raw=True).warning(
+            "提交失败前的上下文进度时出错，本轮进度未保留"
+        )
+        return False
+    return True

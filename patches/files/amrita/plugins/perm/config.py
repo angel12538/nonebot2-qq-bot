@@ -19,7 +19,7 @@ def search_perm(data: dict[str, Any], parent_key="", result=None) -> dict[str, A
     for key, node in data.items():
         current_path = f"{parent_key}.{key}" if parent_key else key
         assert isinstance(node, dict)
-
+        # 检查当前节点权限
         if perm := (node.get("has_permission")) is not None:
             result[current_path] = perm
         elif node.get("explicit_hasnt", False):
@@ -32,7 +32,7 @@ def search_perm(data: dict[str, Any], parent_key="", result=None) -> dict[str, A
 
 class Config(BaseModel):
     enable: bool = Field(title="启用权限插件", default=True, description="是否启用插件")
-    update_from_json: bool = Field(title="启动时从 JSON 更新权限",
+    update_from_json: bool = Field(title="启动时从 JSON 更新权限", 
         default=True, description="本次启动时，将从JSON中读取并更新权限到数据库中。"
     )
     cache_size: int = Field(title="权限缓存大小", default=4096, description="权限缓存大小(修改后重启生效)")

@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from .services import ModelConfigService, PresetService, PromptService
 
 __kernel_version__ = "unknown"
 
-
+# 配置目录
 CONFIG_DIR: Path = store.get_plugin_config_dir()
 driver = get_driver()
 nb_config = driver.config
@@ -40,20 +41,20 @@ def _compile_pattern(pattern: str) -> re.Pattern[str]:
 
 
 class ToolsConfig(BaseModel):
-
+    #  Chat 插件独有（Core 已覆盖的字段移到 core.builtin / core.function_config）
     enable_report: bool = Field(title="启用内容审查", default=True, description="是否启用内容审查系统")
-    report_exclude_system_prompt: bool = Field(title="审查时排除系统提示词",
+    report_exclude_system_prompt: bool = Field(title="审查时排除系统提示词", 
         default=False,
         description="是否排除系统提示词，默认情况下，内容审查会检查系统提示和上下文",
     )
-    report_exclude_context: bool = Field(title="审查时排除上下文",
+    report_exclude_context: bool = Field(title="审查时排除上下文", 
         default=False,
         description="是否排除上下文，仅检查最后一条消息，默认情况下，内容审查会检查系统提示和上下文",
     )
-    report_then_block: bool = Field(title="违规后熔断会话",
+    report_then_block: bool = Field(title="违规后熔断会话", 
         default=True, description="检测到违规内容后是否熔断会话"
     )
-    report_invoke_level: Literal["low", "medium", "high"] = Field(json_schema_extra={"option_labels": {'low': '宽松（low）', 'medium': '适中（medium）', 'high': '严格（high）'}}, title="审查严格程度",
+    report_invoke_level: Literal["low", "medium", "high"] = Field(json_schema_extra={"option_labels": {'low': '宽松（low）', 'medium': '适中（medium）', 'high': '严格（high）'}}, title="审查严格程度", 
         default="medium",
         description="内容审查的严格程度，可选值：low, medium, high",
     )
@@ -73,23 +74,54 @@ class MetaInfoConfig(BaseModel):
     """元信息消息显示开关（Core 通过 io_stream 推送的 MessageWithMetadata）"""
 
     enable: bool = Field(title="元信息总开关", default=True, description="元信息总开关")
-    step: StepLifecycleConfig = Field(title="Step 生命周期消息",
+    step: StepLifecycleConfig = Field(title="Step 生命周期消息", 
         default_factory=StepLifecycleConfig, description="Step 生命周期消息开关"
     )
     reflection: bool = Field(title="反思结果", default=True, description="反思结果（pass/warning/fail）")
-    error_report: bool = Field(title="错误报告",
+    error_report: bool = Field(title="错误报告", 
         default=True, description="错误报告：loop_reasoning / Agent 运行失败"
     )
-    stream_reasoning: bool = Field(title="流式思考块",
-        default=False, description="流式思考块（单token粒度，默认关闭避免刷屏）"
+    stream_reasoning: bool = Field(title="流式思考块", 
+        default=False, description="思考块（收集完整段思考后一次性发送，默认关闭）"
     )
-    reasoning: bool = Field(title="整段思考块",
+    reasoning_summary: bool = Field(title="思考摘要", 
+        default=False,
+        description=(
+            "思考摘要：开启后发送摘要，关闭则发送原始思考"
+            "（原始思考超过合并转发阈值时分段发送）"
+        ),
+    )
+    reasoning_summary_max_chars: int = Field(title="思考摘要字数上限", 
+        default=120,
+        ge=40,
+        le=400,
+        description="思考摘要的字数上限，提示词与超长截断共用",
+    )
+    reasoning_summary_input_chars: int = Field(title="思考摘要输入上限", 
+        default=6000,
+        ge=500,
+        le=50000,
+        description="送进摘要模型的原始思考长度上限，超出只取尾部",
+    )
+    reasoning_summary_max_output: int = Field(title="思考摘要输出预算", 
+        default=1024,
+        ge=64,
+        le=8192,
+        description="摘要调用的输出预算下限，思考与正文共用该预算",
+    )
+    reasoning_summary_timeout_seconds: float = Field(title="思考摘要超时秒数", 
+        default=20.0,
+        ge=1,
+        le=180,
+        description="单次摘要调用超时（秒），provider 较慢时可放宽",
+    )
+    reasoning: bool = Field(title="整段思考块", 
         default=True, description="整段思考块（reasoning / structured_reasoning_step）"
     )
-    tool_call: bool = Field(title="工具调用通知",
+    tool_call: bool = Field(title="工具调用通知", 
         default=False, description="工具调用通知（工具预测与调用结果）"
     )
-    skill_trigger: bool = Field(title="技能触发通知",
+    skill_trigger: bool = Field(title="技能触发通知", 
         default=True, description="技能触发通知（使用了xxx技能）"
     )
 
@@ -98,7 +130,7 @@ class SkillConfig(BaseModel):
     """技能系统配置（faskill Skills）"""
 
     enable: bool = Field(title="启用技能系统", default=True, description="是否启用技能系统")
-    mode: Literal["progressive", "invoke"] = Field(json_schema_extra={"option_labels": {'progressive': '渐进式：统一两个工具（progressive）', 'invoke': '每个技能一个工具（invoke）'}}, title="技能注册模式",
+    mode: Literal["progressive", "invoke"] = Field(json_schema_extra={"option_labels": {'progressive': '渐进式：统一两个工具（progressive）', 'invoke': '每个技能一个工具（invoke）'}}, title="技能注册模式", 
         default="progressive",
         description=(
             "技能工具注册模式：progressive=统一注册 skill_open/skill_read 两个工具；"
@@ -114,17 +146,32 @@ class SkillConfig(BaseModel):
             return {**data, "mode": "invoke"}
         return data
 
-    selected: list[str] = Field(title="启用的技能",
-        default=[],
-        description=("启用的技能名称列表（空列表=全部启用；非空则仅列表内的技能启用）"),
+    all_skills: bool = Field(title="启用全部技能", 
+        default=True,
+        description=(
+            "是否全部启用。True 时 selected 不生效；False 时仅 selected 内的技能启用，"
+            "此时 selected 为空即「一个都不启用」"
+        ),
     )
-    echo_skill_directory: bool = Field(title="回显技能目录",
+    selected: list[str] = Field(title="启用的技能", 
+        default=[],
+        description=("启用的技能名称列表；仅在 all_skills=False 时有意义"),
+    )
+
+    @model_validator(mode="after")
+    def _sync_all_skills(self) -> "SkillConfig":
+        """旧配置没写 all_skills 时按 selected 推断，保证升级后行为不变。"""
+        if "all_skills" not in self.model_fields_set and self.selected:
+            self.all_skills = False
+        return self
+
+    echo_skill_directory: bool = Field(title="回显技能目录", 
         default=True,
         description=(
             "是否在技能返回内容中回显技能目录（远程沙箱场景可关闭，避免暴露本地路径）"
         ),
     )
-    allow_script_execution: bool = Field(title="允许执行技能脚本",
+    allow_script_execution: bool = Field(title="允许执行技能脚本", 
         default=True,
         description=(
             "是否允许执行技能脚本（关闭后不再注入脚本工具，技能只返回正文；"
@@ -136,13 +183,13 @@ class SkillConfig(BaseModel):
 class SessionConfig(BaseModel):
     session_control: bool = Field(title="会话超时自动清理", default=False, description="是否启用会话超时自动清理")
     session_allow_continue: bool = Field(title="允许会话继续", default=True, description="是否允许会话继续")
-    session_control_time: int = Field(title="会话超时（分钟）",
+    session_control_time: int = Field(title="会话超时（分钟）", 
         default=60, description="会话超时时间（单位：分钟）"
     )
-    session_control_history: int = Field(title="会话历史保存条数",
+    session_control_history: int = Field(title="会话历史保存条数", 
         default=10, description="会话历史记录最大保存条数"
     )
-    session_long_running_notify_seconds: int = Field(title="私聊长任务提示（秒）",
+    session_long_running_notify_seconds: int = Field(title="私聊长任务提示（秒）", 
         default=180,
         description="私聊Agent超时提示阈值（单位：秒），超过此时间未返回则提示用户可终止任务。设为0禁用",
     )
@@ -150,18 +197,18 @@ class SessionConfig(BaseModel):
 
 class AutoReplyConfig(BaseModel):
     enable: bool = Field(title="启用自动回复", default=False, description="是否启用自动回复系统")
-    global_enable: bool = Field(title="全局启用",
+    global_enable: bool = Field(title="全局启用", 
         default=False, description="是否全局启用自动回复（无视会话状态）"
     )
     probability: float = Field(title="随机触发概率", default=1e-2, description="随机触发概率（0.01=1%）")
     keywords: list[str] = Field(title="触发关键词", default=["at"], description="触发自动回复的关键字列表")
-    keywords_mode: Literal["starts_with", "contains"] = Field(json_schema_extra={"option_labels": {'starts_with': '以关键词开头（starts_with）', 'contains': '包含关键词（contains）'}}, title="关键词匹配方式",
+    keywords_mode: Literal["starts_with", "contains"] = Field(json_schema_extra={"option_labels": {'starts_with': '以关键词开头（starts_with）', 'contains': '包含关键词（contains）'}}, title="关键词匹配方式", 
         default="starts_with", description="自动回复配置(starts_with/contains)"
     )
 
 
 class FunctionConfig(BaseModel):
-    message_type: Literal["xml", "legacy"] = Field(json_schema_extra={"option_labels": {'xml': '中文标签：清晰但费 Token（xml）', 'legacy': '紧凑格式（legacy）'}}, title="消息格式",
+    message_type: Literal["xml", "legacy"] = Field(json_schema_extra={"option_labels": {'xml': '中文标签：清晰但费 Token（xml）', 'legacy': '紧凑格式（legacy）'}}, title="消息格式", 
         default="legacy",
         description=(
             "消息格式类型：\n"
@@ -171,7 +218,7 @@ class FunctionConfig(BaseModel):
     )
     chat_pending_mode: Literal[
         "single", "queue", "single_with_report", "interactive"
-    ] = Field(json_schema_extra={"option_labels": {'single': '忽略新消息（single）', 'queue': '排队等上一条处理完（queue）', 'single_with_report': '忽略并提示在处理中（single_with_report）', 'interactive': '推给正在运行的对话（interactive）'}}, title="并发消息处理方式",
+    ] = Field(json_schema_extra={"option_labels": {'single': '忽略新消息（single）', 'queue': '排队等上一条处理完（queue）', 'single_with_report': '忽略并提示在处理中（single_with_report）', 'interactive': '推给正在运行的对话（interactive）'}}, title="并发消息处理方式", 
         default="queue",
         description="聊天时，如果同一个Session并发调用但是上一条消息没有处理完时插件的行为。\n"
         + "single: 忽略这条消息；\n"
@@ -179,40 +226,40 @@ class FunctionConfig(BaseModel):
         + "single_with_report: 忽略这条消息并提示用户正在等待。；\n"
         + "interactive: 将消息通过反向流推送给正在运行的ChatObject（Step边界消费）",
     )
-    chat_debounce_window: float = Field(title="防抖窗口（秒）",
+    chat_debounce_window: float = Field(title="防抖窗口（秒）", 
         default=0.0,
         description="消息防抖窗口（秒）：窗口内同一会话同一用户的多条消息（含随后补的图片）会合并为一次请求的用户输入；<=0 时关闭。",
     )
-    chat_debounce_max_messages: int = Field(title="防抖单批最大条数",
+    chat_debounce_max_messages: int = Field(title="防抖单批最大条数", 
         default=20, description="消息防抖单批最大条数，超过即收口；<=0 表示不限制。"
     )
-    chat_debounce_max_wait: float = Field(title="防抖单批最长等待（秒）",
+    chat_debounce_max_wait: float = Field(title="防抖单批最长等待（秒）", 
         default=5.0,
         description="消息防抖单批最长存活时长（秒），超过即收口；<=0 表示不限制。",
     )
-    synthesize_forward_message: bool = Field(title="解析合并转发",
+    synthesize_forward_message: bool = Field(title="解析合并转发", 
         default=True, description="是否解析合并转发消息"
     )
-    nature_chat_style: bool = Field(title="自然分句",
+    nature_chat_style: bool = Field(title="自然分句", 
         default=True, description="是否启用自然对话风格优化(自动分句)"
     )
-    nature_chat_cut_pattern: str = Field(title="分句正则",
+    nature_chat_cut_pattern: str = Field(title="分句正则", 
         default=r'([。！？!?;；\n]+)[""\'\'"\s]*', description="分句功能的正则表达式"
     )
     poke_reply: bool = Field(title="响应戳一戳", default=True, description="是否响应戳一戳事件")
     enable_group_chat: bool = Field(title="启用群聊", default=True, description="是否启用群聊功能")
     enable_private_chat: bool = Field(title="启用私聊", default=True, description="是否启用私聊功能")
-    allow_custom_prompt: bool = Field(title="允许自定义提示词",
+    allow_custom_prompt: bool = Field(title="允许自定义提示词", 
         default=True, description="是否允许用户自定义提示词"
     )
-    use_user_nickname: bool = Field(title="用 QQ 昵称代替群名片",
+    use_user_nickname: bool = Field(title="用 QQ 昵称代替群名片", 
         default=False, description="在群聊中使用QQ昵称而非群名片"
     )
-    forward_threshold: int = Field(title="长回复转合并转发（字数）",
+    forward_threshold: int = Field(title="长回复转合并转发（字数）", 
         default=200,
         description="最终响应超过该字符数时改用合并转发发送（0=禁用）",
     )
-    forward_min_chunk: int = Field(title="合并转发分块最小字数",
+    forward_min_chunk: int = Field(title="合并转发分块最小字数", 
         default=500,
         description="合并转发时每个分块的最小字符数，不满足则不分块",
     )
@@ -226,24 +273,24 @@ class FunctionConfig(BaseModel):
 
 
 class PresetSwitch(BaseModel):
-    backup_preset_list: list[str] = Field(title="备选模型预设",
+    backup_preset_list: list[str] = Field(title="备选模型预设", 
         default=[], description="主模型不可用时自动切换的备选模型预设列表"
     )
-
+    # TODO: 完成 hook 适配后恢复 multi_modal_preset_list（多模态场景预设调用顺序）
 
 
 class ExtendConfig(BaseModel):
-    say_after_self_msg_be_deleted: bool = Field(title="被撤回后自动回复",
+    say_after_self_msg_be_deleted: bool = Field(title="被撤回后自动回复", 
         default=False, description="消息被撤回后是否自动回复"
     )
-    group_added_msg: str = Field(title="入群欢迎消息",
+    group_added_msg: str = Field(title="入群欢迎消息", 
         default="你好，我是Amria，有关使用手册见https://bot.amritabot.com",
         description="入群欢迎消息",
     )
-    send_msg_after_be_invited: bool = Field(title="被邀请入群后发言",
+    send_msg_after_be_invited: bool = Field(title="被邀请入群后发言", 
         default=False, description="被邀请入群后是否主动发言"
     )
-    after_deleted_say_what: list[str] = Field(title="被撤回后的随机回复",
+    after_deleted_say_what: list[str] = Field(title="被撤回后的随机回复", 
         default=[
             "抱歉啦，不小心说错啦～",
             "嘿，发生什么事啦？我",
@@ -265,33 +312,33 @@ class UsageLimitConfig(BaseModel):
     enable_usage_limit: bool = Field(title="启用使用限额", default=False, description="是否启用使用频率限制")
     group_daily_limit: int = Field(title="每群每日次数", default=100, description="单个群组每日最大使用次数")
     user_daily_limit: int = Field(title="每人每日次数", default=100, description="单个用户每日最大使用次数")
-    group_daily_token_limit: int = Field(title="每群每日 Token",
+    group_daily_token_limit: int = Field(title="每群每日 Token", 
         default=200000, description="单个群组每日最大token消耗量"
     )
-    user_daily_token_limit: int = Field(title="每人每日 Token",
+    user_daily_token_limit: int = Field(title="每人每日 Token", 
         default=100000, description="单个用户每日最大token消耗量"
     )
     total_daily_limit: int = Field(title="每日总次数", default=1500, description="总使用次数限制")
     total_daily_token_limit: int = Field(title="每日总 Token", default=1000000, description="总使用token限制")
-    limit_msg: list[str] = Field(title="达到限额时的回复",
+    limit_msg: list[str] = Field(title="达到限额时的回复", 
         default=["今日额度已达上限，请明天再试。"],
         description="达到使用限制时返回的消息",
     )
 
 
-
+#  上下文存储：淘汰时间上限（小时，约 10 年）
 _MAX_TTL_HOURS = 87600
-
+#  单张图片体积上限（KB），与采集侧的硬上限保持一致
 _HARD_MAX_IMAGE_KB = 32 * 1024
-
+#  上面对应的字节数：采集侧（message.py）与内联解码侧（context_store.py）共用同一硬上限
 HARD_MAX_IMAGE_BYTES = _HARD_MAX_IMAGE_KB * 1024
-
+#  淘汰任务节流间隔上限（分钟，一天）
 _MAX_PRUNE_INTERVAL_MINUTES = 1440
-
+#  read_context 单次返回条数上限，拦住把整库记录一次性塑进上下文的配置
 _MAX_READ_CONTEXT_LIMIT = 1000
-
+#  单张图片长/宽上限（像素，8K 边长）
 _HARD_MAX_IMAGE_SIDE = 8192
-
+#  单条消息 / 单次请求的图片数量上限
 _MAX_IMAGES_PER_MESSAGE = 64
 _MAX_IMAGES_PER_REQUEST = 64
 
@@ -303,22 +350,22 @@ class ContextStoreConfig(BaseModel):
     多模态内容二进制本地落库，上下文中只保留占位符，读取时再还原为 base64。
     """
 
-    enable: bool = Field(title="启用上下文存储",
+    enable: bool = Field(title="启用上下文存储", 
         default=True,
         description="是否启用群聊上下文静默存储（关闭后未触发的群消息不再记录，read_context 工具一并禁用）",
     )
-    max_records: int = Field(title="每个会话保留条数",
+    max_records: int = Field(title="每个会话保留条数", 
         default=200,
         ge=0,
         description="每个会话保留的上下文记录条数上限（0=不限制）",
     )
-    record_ttl_hours: int = Field(title="记录保留时长（小时）",
+    record_ttl_hours: int = Field(title="记录保留时长（小时）", 
         default=72,
         ge=0,
         le=_MAX_TTL_HOURS,
         description="上下文记录淘汰时间（小时），0=不按时间淘汰",
     )
-    read_context_limit: int = Field(title="read_context 默认条数",
+    read_context_limit: int = Field(title="read_context 默认条数", 
         default=30,
         ge=1,
         le=_MAX_READ_CONTEXT_LIMIT,
@@ -327,7 +374,7 @@ class ContextStoreConfig(BaseModel):
             f"（1~{_MAX_READ_CONTEXT_LIMIT}）"
         ),
     )
-    read_context_max_images: int = Field(title="read_context 最多还原图片",
+    read_context_max_images: int = Field(title="read_context 最多还原图片", 
         default=4,
         ge=0,
         le=_MAX_IMAGES_PER_MESSAGE,
@@ -336,14 +383,14 @@ class ContextStoreConfig(BaseModel):
             "避免历史图片一次性撑满上下文"
         ),
     )
-    read_context_images: bool = Field(title="read_context 还原图片",
+    read_context_images: bool = Field(title="read_context 还原图片", 
         default=False,
         description=(
             "read_context 是否还原图片：独立开关，与单次请求的图片上限互不影响；"
             "关闭时只返回文本，不再把历史图片塞进工具结果"
         ),
     )
-    max_image_kb: int = Field(title="图片下载上限（KB）",
+    max_image_kb: int = Field(title="图片下载上限（KB）", 
         default=10240,
         ge=0,
         le=_HARD_MAX_IMAGE_KB,
@@ -353,7 +400,7 @@ class ContextStoreConfig(BaseModel):
             f"让手机原图有机会被缩放后再用；0=不限制（内部兜底 {_HARD_MAX_IMAGE_KB}KB）"
         ),
     )
-    max_allowed_size: int = Field(title="图片存入上限（KB）",
+    max_allowed_size: int = Field(title="图片存入上限（KB）", 
         default=2048,
         ge=0,
         le=_HARD_MAX_IMAGE_KB,
@@ -362,7 +409,7 @@ class ContextStoreConfig(BaseModel):
             "仍超出时继续降质、降尺寸压缩直至达标，0=不限制"
         ),
     )
-    max_image_width: int = Field(title="图片最大宽度（像素）",
+    max_image_width: int = Field(title="图片最大宽度（像素）", 
         default=2048,
         ge=0,
         le=_HARD_MAX_IMAGE_SIDE,
@@ -371,7 +418,7 @@ class ContextStoreConfig(BaseModel):
             f"0=不限制（内部兜底 {_HARD_MAX_IMAGE_SIDE}）"
         ),
     )
-    max_image_height: int = Field(title="图片最大高度（像素）",
+    max_image_height: int = Field(title="图片最大高度（像素）", 
         default=2048,
         ge=0,
         le=_HARD_MAX_IMAGE_SIDE,
@@ -380,7 +427,7 @@ class ContextStoreConfig(BaseModel):
             f"0=不限制（内部兜底 {_HARD_MAX_IMAGE_SIDE}）"
         ),
     )
-    max_images_per_message: int = Field(title="单条消息最多图片",
+    max_images_per_message: int = Field(title="单条消息最多图片", 
         default=4,
         ge=0,
         le=_MAX_IMAGES_PER_MESSAGE,
@@ -389,7 +436,7 @@ class ContextStoreConfig(BaseModel):
             f"0=不限制（内部兜底 {_MAX_IMAGES_PER_MESSAGE}）"
         ),
     )
-    max_images_per_request: int = Field(title="单次请求最多图片",
+    max_images_per_request: int = Field(title="单次请求最多图片", 
         default=8,
         ge=0,
         le=_MAX_IMAGES_PER_REQUEST,
@@ -399,13 +446,13 @@ class ContextStoreConfig(BaseModel):
             f"{_MAX_IMAGES_PER_REQUEST}）"
         ),
     )
-    media_ttl_hours: int = Field(title="图片保留时长（小时）",
+    media_ttl_hours: int = Field(title="图片保留时长（小时）", 
         default=24,
         ge=0,
         le=_MAX_TTL_HOURS,
         description="多模态二进制内容淘汰时间（小时），0=不按时间淘汰",
     )
-    prune_interval_minutes: int = Field(title="清理间隔（分钟）",
+    prune_interval_minutes: int = Field(title="清理间隔（分钟）", 
         default=10,
         ge=0,
         le=_MAX_PRUNE_INTERVAL_MINUTES,
@@ -414,12 +461,23 @@ class ContextStoreConfig(BaseModel):
             "0=不节流（每次新增都执行）"
         ),
     )
-    local_media_dirs: list[str] = Field(title="允许读取的本地图片目录",
+    local_media_dirs: list[str] = Field(title="允许读取的本地图片目录", 
         default=[],
         description=(
             "允许读取本地图片的目录白名单（绝对路径），空列表=禁止读取任何本地文件。"
             "消息段中的 file/url 字段完全由客户端控制，放开该白名单等于开放任意文件读取，"
             "仅在确有本地图片目录时才填写。"
+        ),
+    )
+
+    fake_ip_ranges: list[str] = Field(
+        title="放行的 fake-ip 段",
+        default=["198.18.0.0/15", "2001:2::/32"],
+        description=(
+            "放行的 fake-ip 保留段（CIDR，如 198.18.0.0/15），空列表=不放行。"
+            "仅对域名解析结果生效，字面量 IP 一律按公网判定；"
+            "Clash 等代理开启 fake-ip 后需在此显式登记，否则腾讯图床一类域名会被 SSRF 护栏拒绝。"
+            "放行后能否连通取决于 TUN / 透明代理是否按域名路由，HTTP 代理模式下无效。"
         ),
     )
 
@@ -436,22 +494,35 @@ class ContextStoreConfig(BaseModel):
                 )
         return value
 
+    @field_validator("fake_ip_ranges")
+    @classmethod
+    def _check_fake_ip_ranges(cls, value: list[str]) -> list[str]:
+        """fake-ip 段必须是合法的非公网 CIDR。"""
+        for raw in value:
+            try:
+                network = ipaddress.ip_network(raw, strict=False)
+            except ValueError:
+                raise ValueError(f"fake_ip_ranges 不是合法的 CIDR: {raw!r}") from None
+            if network.is_global:
+                raise ValueError(f"fake_ip_ranges 不能登记公网段: {raw!r}")
+        return value
+
 
 class LLM_Config(BaseModel):
-
+    #  Chat 插件独有（Core 已覆盖的字段如 memory_length_limit 等已移至 core.llm）
     tools: ToolsConfig = Field(title="内容审查", default=ToolsConfig(), description="工具调用子系统")
-    block_msg: list[str] = Field(title="熔断提示消息",
+    block_msg: list[str] = Field(title="熔断提示消息", 
         default=["你好，这个问题我暂时无法处理，请稍后再试。"],
         description="触发安全熔断时随机返回的提示消息",
     )
-    agent_strategy: Literal["react", "hybrid-react", "no-action"] = Field(json_schema_extra={"option_labels": {'react': 'ReAct（react）', 'hybrid-react': '混合 ReAct，已废弃（hybrid-react）', 'no-action': '跳过 Agent（no-action）'}}, title="代理策略",
+    agent_strategy: Literal["react", "hybrid-react", "no-action"] = Field(json_schema_extra={"option_labels": {'react': 'ReAct（react）', 'hybrid-react': '混合 ReAct，已废弃（hybrid-react）', 'no-action': '跳过 Agent（no-action）'}}, title="代理策略", 
         default="react",
         description=(
             "代理策略：react(仅使用ReAct) / hybrid-react(已废弃，归并到 react) / "
             "no-action(跳过Agent运行)"
         ),
     )
-    agent_workflow: Literal["react", "step-react"] = Field(json_schema_extra={"option_labels": {'react': '普通 ReAct 循环（react）', 'step-react': '按 Step 分步执行（step-react）'}}, title="推理工作流",
+    agent_workflow: Literal["react", "step-react"] = Field(json_schema_extra={"option_labels": {'react': '普通 ReAct 循环（react）', 'step-react': '按 Step 分步执行（step-react）'}}, title="推理工作流", 
         default="react",
         description=(
             "推理工作流：react(普通ReAct循环，一轮工具调用内完成推理与执行) / "
@@ -459,49 +530,66 @@ class LLM_Config(BaseModel):
             "支持计划修订update_step、停滞检测、Step间压缩，需模型支持结构化输出)"
         ),
     )
+    agent_fallback_on_failure: bool = Field(
+        default=False,
+        description=(
+            "Agent 运行失败时是否回退到纯对话：开启时会把本轮工具上下文回滚，"
+            "再补一次不带工具的普通补全（旧行为）——上下文已被回滚，补出来的"
+            "回复与真实工具链脱节；默认关闭，失败直接终止本轮并提示用户"
+        ),
+    )
+    adapter_retry_max: int = Field(
+        default=2,
+        ge=0,
+        description=(
+            "适配器请求错误（限流/超时/连接失败等归一化异常）的自动重试次数："
+            "命中后在中间件里重入解释器、从崩溃节点重跑，重试成功会提示用户。"
+            "0 表示关闭重试，失败直接走终止路径。"
+        ),
+    )
 
 
 class Config(BaseModel):
-
-    core: AmritaCoreConfig = Field(title="核心设置",
+    #  直接嵌入 Core 配置
+    core: AmritaCoreConfig = Field(title="核心设置", 
         default_factory=AmritaCoreConfig,
         description="Amrita Core 原生配置（与 chat 插件共享）。写入时自动同步到 Core 全局单例。",
     )
 
-
-    preset_extension: PresetSwitch = Field(title="模型预设扩展",
+    #  Chat 插件独有字段
+    preset_extension: PresetSwitch = Field(title="模型预设扩展", 
         default=PresetSwitch(), description="预设模型扩展配置"
     )
     session: SessionConfig = Field(title="会话管理", default=SessionConfig(), description="会话管理配置")
     skills: SkillConfig = Field(title="技能系统", default=SkillConfig(), description="技能系统配置")
-    meta: MetaInfoConfig = Field(title="元信息消息",
+    meta: MetaInfoConfig = Field(title="元信息消息", 
         default=MetaInfoConfig(), description="元信息消息显示开关"
     )
-    autoreply: AutoReplyConfig = Field(title="自动回复",
+    autoreply: AutoReplyConfig = Field(title="自动回复", 
         default=AutoReplyConfig(), description="自动回复设置"
     )
-    function: FunctionConfig = Field(title="功能开关",
+    function: FunctionConfig = Field(title="功能开关", 
         default=FunctionConfig(), description="功能开关配置"
     )
     extended: ExtendConfig = Field(title="扩展行为", default=ExtendConfig(), description="扩展行为设置")
     llm: LLM_Config = Field(title="LLM 功能", default=LLM_Config(), description="LLM核心功能配置")
-    context: ContextStoreConfig = Field(title="群聊上下文存储",
+    context: ContextStoreConfig = Field(title="群聊上下文存储", 
         default=ContextStoreConfig(),
         description="群聊上下文静默存储与多模态本地存储配置",
     )
     extra: dict[str, Any] = Field(title="扩展预留区", default={}, description="扩展预留区")
-    usage_limit: UsageLimitConfig = Field(title="使用限额",
+    usage_limit: UsageLimitConfig = Field(title="使用限额", 
         default=UsageLimitConfig(), description="使用限额配置"
     )
     enable: bool = Field(title="启用聊天功能", default=False, description="是否启用 Amrita的聊天能力")
-    parse_segments: bool = Field(title="解析特殊消息段",
+    parse_segments: bool = Field(title="解析特殊消息段", 
         default=True, description="是否解析特殊消息段（如@提及/合并转发等）"
     )
     preset: str = Field(title="默认模型预设", default="default", description="默认使用的模型预设配置名称")
-    group_prompt_character: str = Field(title="群聊提示词模板",
+    group_prompt_character: str = Field(title="群聊提示词模板", 
         default="default", description="群聊场景使用的提示词模板名称"
     )
-    private_prompt_character: str = Field(title="私聊提示词模板",
+    private_prompt_character: str = Field(title="私聊提示词模板", 
         default="default", description="私聊场景使用的提示词模板名称"
     )
 
@@ -546,7 +634,7 @@ class Config(BaseModel):
         if not isinstance(data, dict):
             return data
 
-
+        # 迁移内嵌 default_preset -> models/default.json（若目标不存在），随后移除该键：default 预设一律由磁盘承载
         if isinstance(data.get("default_preset"), dict):
             try:
                 default_json = CONFIG_DIR / "models" / "default.json"
@@ -560,7 +648,7 @@ class Config(BaseModel):
             data.pop("default_preset")
 
         if "core" in data:
-
+            #  已迁移的配置也可能残留 1.0 已移除的 hide 开关，一并搬走
             core = data.get("core")
             cls._migrate_hide_switches(
                 data, core.get("builtin") if isinstance(core, dict) else None
@@ -569,7 +657,7 @@ class Config(BaseModel):
 
         core_data: dict[str, Any] = {}
 
-
+        # cookies -> core.cookie
         if "cookies" in data:
             cookies = data.pop("cookies")
             if isinstance(cookies, dict):
@@ -582,7 +670,7 @@ class Config(BaseModel):
                     if v is not None
                 }
 
-
+        # llm.* -> core.llm (CoreLLMConfig fields)
         if "llm" in data and isinstance(data["llm"], dict):
             llm = data["llm"]
             core_llm: dict[str, Any] = {}
@@ -594,11 +682,11 @@ class Config(BaseModel):
             if core_llm:
                 core_data["llm"] = core_llm
 
-
+            # llm.tools.* -> core.builtin & core.function_config
             if "tools" in llm and isinstance(llm["tools"], dict):
                 tools = llm["tools"]
 
-
+                #  1.0 已移除的 hide 开关 -> 本插件的 meta 开关
                 cls._migrate_hide_switches(data, tools)
 
                 core_data["builtin"] = {
@@ -679,7 +767,7 @@ class ConfigManager(EnvfulConfigManager[Config]):
     __lateinit__ = True
 
     def __init__(self) -> None:
-
+        # 领域服务（阶段 3）：配置读写与业务语义解耦，构造只依赖惰性回调，配置加载前后均可安全初始化
         self.presets = PresetService(
             self.preset_store,
             get_ins_config=lambda: self.ins_config,
@@ -716,7 +804,7 @@ class ConfigManager(EnvfulConfigManager[Config]):
             logger.success("完成")
 
         async def skills_callback():
-
+            # 延迟导入避免循环依赖（skills.py 顶层 import 本模块）
             from .skills import reload_skills
 
             logger.info("正在重载技能目录...")
@@ -743,7 +831,7 @@ class ConfigManager(EnvfulConfigManager[Config]):
             lambda *_: models_callback(),
             owner_name="chat",
         )
-
+        # 技能目录回调：文件变化自动重新 discover（自定义 filter 会替换默认过滤，故需自行检查路径前缀）
         await UniConfigManager().add_directory(
             "skills",
             lambda *_: skills_callback(),

@@ -6,14 +6,12 @@ import time
 
 import psutil
 
-
 _NET_SKIP = (
     "loopback", "meta", "clash", "mihomo", "sing-box", "tun", "tap", "vmware", "vethernet", "virtualbox",
     "hyper-v", "wsl", "docker", "veth", "br-", "tailscale", "zerotier", "wireguard", "bluetooth", "蓝牙",
     "本地连接*", "isatap", "teredo",
 )
 _net_last: tuple[float, int, int] | None = None
-
 
 psutil.cpu_percent(interval=None)
 
@@ -77,7 +75,6 @@ def _disks() -> list[dict]:
                 "_root": os.path.normcase(part.mountpoint),
             }
         )
-
     owners = [d for d in out if here.startswith(d["_root"])]
     if owners:
         max(owners, key=lambda d: len(d["_root"]))["current"] = True
@@ -123,26 +120,26 @@ def calculate_system_health() -> dict:
     Returns:
         dict: 包含各项指标健康度和总体健康值的字典
     """
-
+    # 获取CPU使用率
     cpu_percent = psutil.cpu_percent(interval=None)
     cpu_health = _calculate_cpu_health(cpu_percent)
 
-
+    # 获取内存使用率
     memory_info = psutil.virtual_memory()
     memory_health = _calculate_memory_health(memory_info.percent)
 
-
+    # 获取磁盘使用率
     disk_info = psutil.disk_usage("/")
     disk_percent = (disk_info.used / disk_info.total) * 100
     disk_health = _calculate_disk_health(disk_percent)
 
-
+    # 获取关键进程状态
     process_health = _calculate_process_health()
 
-
+    # 获取系统负载
     load_health = _calculate_load_health()
 
-
+    # 计算总体健康值
     overall_health = (
         cpu_health * 0.25
         + memory_health * 0.25
@@ -151,7 +148,7 @@ def calculate_system_health() -> dict:
         + load_health * 0.05
     )
 
-
+    # 确定健康等级
     health_level = _get_health_level(overall_health)
 
     return {
@@ -203,10 +200,10 @@ def _calculate_disk_health(disk_percent: float) -> float:
 def _calculate_process_health() -> float:
     """计算进程健康度（简化实现）"""
     try:
-
+        # 获取所有进程数量
         process_count = len(list(psutil.process_iter()))
 
-
+        # 简化处理：假设进程数量在正常范围内
         if process_count < 500:
             return 100.0
         elif process_count < 1000:
@@ -220,14 +217,14 @@ def _calculate_process_health() -> float:
 def _calculate_load_health() -> float:
     """计算系统负载健康度"""
     try:
-
+        # 获取系统负载
         load_avg = os.getloadavg()
-        load = load_avg[0]
+        load = load_avg[0]  # 1分钟平均负载
 
-
+        # 获取CPU核心数
         cpu_count = psutil.cpu_count()
 
-
+        # 处理cpu_count可能为None的情况
         if cpu_count is None:
             cpu_count = 1
 

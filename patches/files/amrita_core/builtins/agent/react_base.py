@@ -28,7 +28,7 @@ from amrita_core.builtins.agent.events import (
     StepToolCallEvent,
     StepToolReturnEvent,
 )
-from amrita_core.builtins.agent.state import AgentRunState, DAGNode
+from amrita_core.builtins.agent.state import AgentRunState
 from amrita_core.contents import MessageMetadataPayload, MessageWithMetadata
 from amrita_core.exceptions import UnsupportedContentError
 from amrita_core.libchat import (
@@ -121,12 +121,12 @@ def _resolve_tool_name(tool: ToolFunctionSchema | dict) -> str:
     return tool.function.name
 
 
-
+# Result handed back for a tool call made after the budget is spent.
 TOOL_BUDGET_REFUSAL = (
     "Refused: the tool call budget for this run is spent. Answer the user with"
     " the information you already have, and say plainly what is still missing."
 )
-
+# Closing message when the model keeps calling tools past the refusals.
 TOOL_BUDGET_NOTICE = (
     "[AmritaAgent] Tool call budget exhausted; the model kept requesting tools,"
     " so the run was closed with the information gathered so far."
@@ -204,17 +204,17 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
     origin_msg: str = ""
     origin_instruction: str = ""
     reasoning_pc = 0
-    _suggested_stop: bool = False
+    _suggested_stop: bool = False  # Flag to switch tool_choice from required to auto
     _reasoning_tool_template: Template = REASONING_TEMPLATE
     _reasoning_content_template: Template = REASONING_CONTENT_TEMPLATE
     _structured_reasoning_template: Template = STRUCTURED_REASONING_TEMPLATE
     _reflection_template: Template = REFLECTION_TEMPLATE
 
-
+    #  Reasoning Enhancement State
     _predicted_tools: list[str]
     """Tools predicted during structured reasoning."""
 
-
+    #  Semantic step-level run state (native step loop)
     _run_state: "AgentRunState | None" = None
     """Semantic step-level run state, bridged from the framework loop state."""
 
@@ -231,7 +231,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         thinking = preset.thinking_config
         if thinking is None:
             return False
-
+        # ``enable_thinking`` alone also puts the provider in thinking mode, and those providers reject forced tool_choice just the same.
         return thinking.thinking_type == "enabled" or bool(thinking.enable_thinking)
 
     def _resolve_tool_choice(self, desired: ToolChoice) -> ToolChoice:
@@ -245,7 +245,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             return desired
         if desired == "required" or isinstance(desired, ToolFunctionSchema):
             return "auto"
-        return desired
+        return desired  # "auto" | "none" pass through unchanged
 
     def _use_agentic_path(self) -> bool:
         """Whether this run uses the streaming agentic gateway.
@@ -335,7 +335,6 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 *(message for message in messages if message.role != "system"),
                 Message(role="system", content=_TOOL_JUDGMENT_TAIL_PROMPT),
             ]
-
             judgment_preset = self.preset
             if hasattr(judgment_preset, "model_copy"):
                 judgment_preset = judgment_preset.model_copy(deep=True)
@@ -348,7 +347,6 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 usage=self.usage,
                 response_format=_TOOL_JUDGMENT_RESPONSE_FORMAT,
             )
-
             decision_content = None if judgment.tool_calls else _NO_TOOL_REPLY
             if judgment.content != decision_content:
                 judgment = judgment.model_copy(update={"content": decision_content})
@@ -369,7 +367,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 elif isinstance(chunk, (str, MessageContent)):
                     await self.io_stream.yield_response(chunk)
         finally:
-
+            # Close now: a GC-time close tears the live HTTP stream down.
             await stream.aclose()
         if response is None:
             raise RuntimeError("No final response from agentic call.")
@@ -383,14 +381,14 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         if config.builtin.tool_calling_mode == "agent":
             self.tools.append(STOP_TOOL)
         self.tools.extend(self.tools_manager.tools_meta().values())
-
+        #  Initialize reasoning enhancement state
         self._predicted_tools = []
         self._run_state = None
-
+        # The plan-revision built-in (update_step) is exposed only when the native step loop activates (intro_step), never in the legacy loop.
         self._step_tools_injected = False
-
-        self._last_plan_snapshot: str | None = None
-
+        # Last plan snapshot injected into the context (change detection).
+        self.last_plan_snapshot: str | None = None
+        # Peer (reverse-stream) input: lazily opened on first Step boundary; closed once (idempotent) when the agent run finishes.
         self._peer_input_gen: AsyncGenerator[Any, None] | None = None
         self._peer_input_closed: bool = False
         self.origin_msg: str = (
@@ -403,7 +401,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             else ctx.original_context.user_query.content
         )
 
-
+    # Step lifecycle (native step loop): intro/leave mark boundaries; a Step may span multiple iterations, all state lives in self.run_state.
 
     @property
     def run_state(self) -> "AgentRunState | None":
@@ -414,7 +412,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
     def run_state(self, value: "AgentRunState | None") -> None:
         self._run_state = value
 
-    def _init_run_state(self) -> "AgentRunState":
+    def init_run_state(self) -> "AgentRunState":
         """Create (or reuse) the semantic run state for this strategy.
 
         The framework bridge (``AGENT_ENTRY``) shares one instance between
@@ -438,13 +436,13 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         Args:
             phase: the reasoning phase being entered.
         """
-
-        self._ensure_step_tools()
-        await self._drain_peer_input()
-        rs = self._init_run_state()
+        # Only the native step workflow calls intro_step - the legacy loop never does - so this is the reliable point to expose the plan-revision built-in (idempotent).
+        self.ensure_step_tools()
+        await self.drain_peer_input()
+        rs = self.init_run_state()
         rs.begin_step(phase)
 
-    def _ensure_step_tools(self) -> None:
+    def ensure_step_tools(self) -> None:
         """Expose the ``update_step`` built-in once (idempotent).
 
         Called from ``intro_step``, which only the native step loop reaches;
@@ -461,7 +459,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 "Step loop active: exposed 'update_step' built-in to the model."
             )
 
-    async def _drain_peer_input(self) -> None:
+    async def drain_peer_input(self) -> None:
         """Drain pending peer messages at a Step boundary (non-blocking).
 
         Consumes every object the consumer pushed over the reverse stream
@@ -480,20 +478,20 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             try:
                 self._peer_input_gen = stream.get_producer_input_generator()
             except StreamStateError:
-
+                # Reverse stream already consumed (callback mode, another consumer, ...): silently skip peer draining.
                 self._peer_input_closed = True
                 return
         while True:
-
+            # Non-blocking drain: wait_for(coro, 0) would time out before the coroutine even runs; a 1ms window is enough for an already buffered item (anyio receive_nowait returns synchronously).
             try:
                 item = await asyncio.wait_for(
                     self._peer_input_gen.__anext__(), timeout=0.001
                 )
             except asyncio.TimeoutError:
-                break
+                break  # No more pending messages right now.
             except StopAsyncIteration:
                 self._peer_input_closed = True
-                break
+                break  # Peer sent the done marker.
             self.ctx.message.append(
                 Message(role="user", content=f"[peer message]\n{item}")
             )
@@ -520,7 +518,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
 
     async def leave_step(self, phase: "Phase | None" = None) -> None:
         """Leave a Step boundary (default no-op; subclasses may override)."""
-
+        # Hook point: token accounting, stall injection, compression and the subject-predicate summary are implemented by subclasses / mixins.
         return
 
     async def after_iteration(self) -> None:
@@ -554,7 +552,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         or set ``cancel`` (or raise :class:`StepAbortError`) to cancel the
         call without executing it.
         """
-        rs = self._init_run_state()
+        rs = self.init_run_state()
         ev = StepToolCallEvent.constructor(
             rs,
             tool_name=tool_call.function.name,
@@ -577,7 +575,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         or set ``skip_append`` (or raise :class:`StepAbortError`) to skip
         writing the result back to the context.
         """
-        rs = self._init_run_state()
+        rs = self.init_run_state()
         ev = StepToolReturnEvent.constructor(
             rs,
             tool_name=tool_call.function.name,
@@ -591,7 +589,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             return (ev.result, True)
         return (ev.result, ev.skip_append)
 
-    async def _emit_step_event(
+    async def emit_step_event(
         self,
         content: str,
         metadata: MessageMetadataPayload,
@@ -667,40 +665,16 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         return False
 
     async def _handle_update_step(self, args: dict[str, Any]) -> None:
-        """Handle the ``update_step`` built-in tool.
+        """Apply one ``update_step`` action through the handler table.
 
-        Updates the semantic plan in ``run_state`` only — the Sense workflow
-        itself is not modified (DAG is a hint layer, execution stays linear).
-
-        Args:
-            args: tool arguments with ``action`` (replan/mark_done/add_step/
-                remove_step) and optional ``dag`` / ``node`` / ``node_id``.
+        The four actions (replan / mark_done / add_step / remove_step) are
+        separate functions in ``step_nodes.PLAN_UPDATE_ACTIONS``; this method
+        only routes to them, so a new action is a table entry rather than
+        another branch in the tool handler.
         """
-        rs = self._init_run_state()
-        action = args.get("action")
+        from amrita_core.components import step_nodes
 
-        if action == "replan" and args.get("dag"):
-            rs.plan = [DAGNode.model_validate(n) for n in args["dag"]]
-            rs.completed_step_ids = []
-            rs.current_step_id = None
-        elif action == "mark_done":
-            rs.complete_current_node()
-        elif action == "add_step" and args.get("node"):
-            node = DAGNode.model_validate(args["node"])
-            if rs.plan is None:
-                rs.plan = []
-            rs.plan.append(node)
-        elif action == "remove_step" and args.get("node_id"):
-            nid = args["node_id"]
-            if rs.plan:
-                rs.plan = [n for n in rs.plan if n.id != nid]
-            if nid in rs.completed_step_ids:
-                rs.completed_step_ids.remove(nid)
-        rs.plan_revision += 1
-        logger.info(
-            f"update_step({action}) applied, plan_revision={rs.plan_revision}, "
-            f"plan={[n.id for n in (rs.plan or [])]}, done={rs.completed_step_ids}"
-        )
+        step_nodes.apply_plan_update(self, args)
 
     async def _generate_reasoning_content(
         self, tool_call: ToolCall, reasoning_trigger_msg: list[CONTENT_LIST_TYPE_ITEM]
@@ -757,7 +731,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             content=template_content,
         )
 
-
+        # Custom yield wrapper that emits reasoning chunk metadata during streaming (per-step metadata emitted post-hoc after parsing).
         def _yield_wrapper(chunk):
             if isinstance(chunk, str):
                 return MessageWithMetadata(
@@ -781,13 +755,13 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             yield_to_wrapper=_yield_wrapper,
         )
 
-
+        # Prefer `content` (template output), fall back to the provider's native `reasoning_content` field.
         reasoning_text = ct.content or ct.reasoning_content or ""
         if use_structured:
-
+            # Parse steps for metadata tracking
             steps = self._parse_reasoning_steps(reasoning_text)
             if steps:
-
+                # Emit per-step metadata for front-end consumption
                 for step in steps:
                     await self._emit_step_metadata(step)
 
@@ -847,7 +821,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             List of dicts with keys: step_idx, total, phase, content
         """
 
-
+        # Match [Step N/M] [phase] blocks
         step_pattern = re.compile(
             r"\[Step\s+(\d+)(?:/(\d+))?\]\s*\[(\w+)\]\s*\n(.*?)(?=\n\[Step\s+\d|\n\[TOOL_PREDICTION\]|\Z)",
             re.DOTALL,
@@ -874,7 +848,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         )
         if pred_match:
             tools_str = pred_match.group(1).strip()
-
+            # Split by comma, strip whitespace
             return [t.strip() for t in tools_str.split(",") if t.strip()]
         return None
 
@@ -920,7 +894,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         reflection_results: list[dict[str, str]] = []
 
         for _ in range(max_rounds):
-
+            # Build system message via Jinja2 (CPU-bound, run in thread)
             reflection_system_msg = await asyncio.to_thread(
                 self._reflection_template.render,
                 last_step=self.agent_last_step or "No previous step",
@@ -962,7 +936,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 }
             )
 
-
+            # Stream reflection result to user
             await self.io_stream.yield_response(
                 MessageWithMetadata(
                     content=f"[Reflection] {check_type}: {result}",
@@ -985,7 +959,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
 
             logger.info(f"Reflection {check_type}: {result} — {detail}")
 
-
+            # If any reflection passes, we consider it satisfactory
             if result == "pass":
                 break
 
@@ -1134,7 +1108,6 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             function_call_id: ID of the function call
             function_response: Response from the function
         """
-        pass
 
     @abstractmethod
     async def _append_reasoning(
@@ -1158,7 +1131,6 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         Args:
             prompt: The loop detection prompt message
         """
-        pass
 
     async def _run_tool_calls_concurrently(
         self,
@@ -1220,8 +1192,8 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                     except json.JSONDecodeError:
                         args = {}
                     await self._handle_update_step(args)
-
-                    rs = self._init_run_state()
+                    # Echo the revised plan back so the model can confirm the change without waiting for the next Step intro.
+                    rs = self.init_run_state()
                     plan_desc = (
                         ", ".join(n.id for n in (rs.plan or []))
                         if rs.plan
@@ -1264,13 +1236,13 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                             self.ctx.message.append(
                                 Message(role="user", content=correction_msg)
                             )
-
+                            # Empty result -> caller skips stop response.
                             return (tc, "", None)
 
                     result = self._build_stop_response(args)
                     return (tc, result, None)
 
-
+                # Regular tool: the pre-call event and its argument rewrite already ran in _prepare_tool_calls, so only execution and the post-call event are left here.
                 result = await self.call_tool(tc)
                 result, skip_append = await self._trigger_tool_return_event(tc, result)
                 if skip_append:
@@ -1323,7 +1295,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         prepared: list[ToolCall] = []
         cancelled: list[str | None] = []
         for tool_call in tool_calls:
-
+            # Record the signature for per-Step stall detection before the guard reads it, so a cancelled call counts like it used to.
             self._record_tool_signature(tool_call)
             if self._should_cancel_tool_call(tool_call):
                 prepared.append(tool_call)
@@ -1342,15 +1314,18 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                     "Cancelled: Reach the max limit of repeatly calling tool."
                 )
                 continue
-            if args_str != tool_call.function.arguments:
-                tool_call = ToolCall(
-                    id=tool_call.id,
-                    function=Function(
-                        name=tool_call.function.name,
-                        arguments=args_str,
-                    ),
+            if args_str == tool_call.function.arguments:
+                prepared.append(tool_call)
+            else:
+                prepared.append(
+                    ToolCall(
+                        id=tool_call.id,
+                        function=Function(
+                            name=tool_call.function.name,
+                            arguments=args_str,
+                        ),
+                    )
                 )
-            prepared.append(tool_call)
             cancelled.append(None)
         return prepared, cancelled
 
@@ -1374,7 +1349,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         try:
             arguments: dict[str, Any] = json.loads(tool_call.function.arguments)
         except (json.JSONDecodeError, RecursionError):
-
+            # Malformed or absurdly nested arguments: let the call run alone, so its own error handling reports it instead of aborting the round here.
             return False
         if not isinstance(arguments, dict):
             return False
@@ -1432,7 +1407,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             results: Round-sized output list, written at each call's own index.
         """
         limit = self.config.function_config.agent_tool_parallel_limit
-
+        # An unlimited pool is the same rolling loop with the cap lifted, so a failing worker cancels its siblings instead of leaving them running.
         cap = len(group) if limit <= 0 else min(limit, len(group))
 
         pending: list[int] = list(group)
@@ -1476,17 +1451,17 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
         """
         if not (tool_calls := response_msg.tool_calls):
             if self._use_agentic_path():
-
+                # The model ended the turn: this is the answer, skip completion.
                 self._store_final_response(response_msg)
             return False
 
         if self._budget_exhausted:
-
+            # Refuse rather than execute: keeps the pairing valid, drops no tools.
             if (
                 self._refusal_rounds
                 >= self.config.function_config.agent_tool_refusal_rounds
             ):
-
+                # Close before appending: no assistant message left unanswered.
                 logger.warning(
                     "Model kept requesting tools after the budget was spent;"
                     " closing the turn with a notice."
@@ -1505,10 +1480,10 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             )
             return True
 
-
+        # Every built-in goes last: process_message streams to the user, update_step rewrites the plan, verify_reasoning reflects, so running one before a regular call would surface a side effect the later call contradicts.
         tool_calls.sort(key=lambda tc: tc.function.name in BUILTIN_TOOLS_NAME)
 
-
+        #  Notify "calling" for every tool, unconditionally: the stream carries structured `function_call` events and consumers decide whether to render them.
         for tc in tool_calls:
             await self.io_stream.yield_response(
                 MessageWithMetadata(
@@ -1528,10 +1503,10 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
             tuple[ToolCall, TOOL_RESULT_CONTENT, BaseException | None]
         ] = await self._run_tool_calls_concurrently(tool_calls)
 
-
+        # Collect results, then append ONE assistant message with every tool_call followed by all ToolResults (never split per call).
         result_msg_list: list[ToolResult] = []
         collected: list[tuple[ToolCall, TOOL_RESULT_CONTENT, BaseException | None]] = []
-        should_continue = True
+        should_continue = True  # default: keep looping (old `ret` semantics)
         for tc, func_response, exc in concurrent_results:
             function_name = tc.function.name
             is_reasoning = function_name == REASONING_TOOL.function.name
@@ -1539,7 +1514,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
 
             if is_reasoning:
                 if content_text(func_response).startswith("ERR:"):
-
+                    # Reasoning generation failed (raised inside the concurrent runner); surface the error, don't swallow.
                     self.reasoning_pc = 0
                     await self._handle_error_append(
                         tc,
@@ -1548,16 +1523,16 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                         response_msg=response_msg,
                     )
                 else:
-
+                    # _run_tool_calls_concurrently already called _append_reasoning.
                     should_continue = True
-
+                # The pair was appended above (error) or by the runner (success) - never re-appended via the collected batch.
                 continue
 
             if is_stop:
                 if not content_text(func_response):
-
+                    # Reflection failed — correction already injected, continue.
                     continue
-
+                # The STOP runner already reset reasoning_pc.
             else:
                 self.reasoning_pc = 0
 
@@ -1577,7 +1552,7 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
 
             prompt = self._check_and_handle_loop_reasoning()
             if prompt is not None:
-
+                # Flush the collected results before stopping early.
                 await self._append_tool_results_batch(response_msg, collected)
                 collected.clear()
                 await self._handle_loop_reasoning_cleanup(prompt)
@@ -1592,13 +1567,13 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                         ),
                     )
                 )
-
+                # Stop early — don't process remaining results.
                 should_continue = False
                 break
 
         await self._append_tool_results_batch(response_msg, collected)
 
-
+        #  Notify once with the complete result list.
         if result_msg_list:
             await self._notify_tool_calls(
                 result_msg_list,
@@ -1662,7 +1637,6 @@ class BaseReActAgentStrategy(AgentStrategy, ABC):
                 and ``reasoning_signature`` back on the fabricated assistant
                 message (thinking-mode round-trip).
         """
-        ...
 
     async def _handle_tool_error_common(
         self,

@@ -35,7 +35,6 @@ LOG = ROOT / "logs" / "outbound_guard.log"
 BLOCK_NOTICE = "（这条消息疑似包含本机路径或凭据，已被安全策略拦截）"
 
 
-
 RULES = [
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
     ("身份证", re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")),
@@ -60,24 +59,17 @@ def scrub(text: str) -> tuple[str, list[str]]:
 
 
 
-
 _KEYWORDS = (
     r"token|密码|密钥|口令|password|passwd|secret|api[_-]?key|authorization"
     r"|bearer|access[_-]?key|credential|cookie"
 )
 SECRET_RULES = [
-
     ("本机路径", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|]+")),
-
     ("本机路径", re.compile(r"\\\\[^\\\s\"'<>|]+\\[^\s\"'<>|]+")),
-
     ("本机路径", re.compile(r"(?<![A-Za-z0-9])(?:/home/|/Users/|/etc/|/var/|/root/)[^\s\"'<>|]*")),
-
-
     ("凭据", re.compile(
         rf"(?:{_KEYWORDS})[\"']?\s*(?:[:=：]|是|为)\s*[\"']?[A-Za-z0-9_\-./+=]{{4,}}", re.I
     )),
-
     ("凭据", re.compile(
         rf"(?:{_KEYWORDS})\s+(?=[A-Za-z_\-./+]*\d)[A-Za-z0-9_\-./+]{{8,}}", re.I
     )),
@@ -113,7 +105,6 @@ def _forms(text: str) -> list[str]:
                 buf = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True)
             except Exception:
                 continue
-
             if not buf or base64.b64encode(buf).decode().rstrip("=") != raw:
                 continue
             try:
@@ -122,7 +113,6 @@ def _forms(text: str) -> list[str]:
                 continue
             forms += [decoded, _compact(decoded)]
     return forms
-
 
 
 _SECRET_KEY_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE)", re.I)
@@ -168,7 +158,6 @@ def _known_secrets() -> list[str]:
             m = re.match(r"\s*([A-Za-z_][\w.]*)\s*=\s*(.+?)\s*$", line)
             if m and _SECRET_KEY_RE.search(m.group(1)):
                 values.append(m.group(2).strip().strip("\"'"))
-
     cleaned = sorted({v for v in values if len(v) >= 8 and not v.lower().startswith(("http://", "https://"))})
     _known_cache.update(sig=sig, values=cleaned)
     return cleaned
@@ -205,7 +194,6 @@ def _qw(section: str, key: str, default):
 
 def block_notice() -> str:
     text = str(_qw("outbound", "block_notice", BLOCK_NOTICE) or "").strip()
-
     return text if text and not secret_reason(text) else BLOCK_NOTICE
 
 
@@ -235,7 +223,6 @@ def log_event(
         pass
     if blocked and target:
         _notify_admins(target, hits)
-
 
 
 
@@ -278,7 +265,6 @@ def _notify_admins(target: str, hits: list[str]) -> None:
 
 
 
-
 _SEND_APIS = {
     "send_msg",
     "send_group_msg",
@@ -301,7 +287,7 @@ def _clean_message(message, res: _Result):
     from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
     def one_text(text: str) -> str:
-        text = strip_mention_marks(text)
+        text = strip_mention_marks(text)  # 合并转发等没走引用转换的地方，标记直接去掉
         res.length += len(text)
         cleaned, hits, blocked = guard_text(text)
         res.hits += hits
@@ -356,7 +342,6 @@ def _blocked_payload(api: str, data: dict) -> dict:
 
 
 
-
 _SILENCE_RE = re.compile(r"[〔【\[(（]\s*不回\s*[〕】\])）]")
 _SILENCE_APIS = {"send_msg", "send_group_msg", "send_private_msg"}
 _FILLER = " \t\r\n。，,.!！?？~～…、"
@@ -382,7 +367,6 @@ def _strip_silence(message):
                 if new.strip(_FILLER) or new == text:
                     items.append(MessageSegment.text(new) if isinstance(seg, MessageSegment) else {**seg, "data": {**data, "text": new}})
             else:
-
                 content = content or seg_type not in ("reply", "at")
                 items.append(seg)
         return (Message(items) if isinstance(message, Message) else items), found, content
@@ -390,8 +374,7 @@ def _strip_silence(message):
 
 
 
-
-_pending_ref: dict[int, tuple] = {}
+_pending_ref: dict[int, tuple] = {}  # 群号 -> (单独成句的引用 id, 时间)
 _REF_RE = re.compile(r"[〔【\[]\s*(?:引用|回复)\s*[:：]\s*(-?\d+)\s*[〕】\]]")
 _AT_RE = re.compile(r"[〔【\[]\s*@\s*(\d{5,12})\s*[〕】\]]")
 _MAX_AT = 3
@@ -436,7 +419,7 @@ async def _valid_ref(bot, original, group_id: int, message_id: int) -> bool:
 
     if known_message(group_id, message_id):
         return True
-    try:
+    try:  # 重启后内存里没有，问一下接口；拿不到群号的一律不认
         res = await original(bot, "get_msg", message_id=message_id)
         return int((res or {}).get("group_id") or 0) == int(group_id)
     except Exception:
@@ -450,7 +433,7 @@ async def _valid_at(bot, original, group_id: int, user_id: int) -> bool:
 
     if known_speaker(group_id, user_id):
         return True
-    try:
+    try:  # 不是最近说过话的人：确认确实是群成员
         await original(bot, "get_group_member_info", group_id=group_id, user_id=user_id)
         return True
     except Exception:
@@ -519,7 +502,6 @@ async def _apply_mentions(bot, original, message, group_id: int | None):
             out.insert(0, MessageSegment.reply(rid))
         else:
             dropped.append(f"引用{rid}")
-
     tidy: list = []
     for seg in out:
         if seg.type == "text":
@@ -542,10 +524,6 @@ async def _apply_mentions(bot, original, message, group_id: int | None):
 
 
 
-
-
-
-
 _RECENT_SECONDS = 120
 _RECENT_MAX = 10
 _recent_out: dict[str, deque] = {}
@@ -553,7 +531,7 @@ _recent_out: dict[str, deque] = {}
 
 def _target_key(api: str, data: dict) -> str | None:
     if api not in _SILENCE_APIS:
-        return None
+        return None  # 合并转发是一次发完的，单条检查已经看到全文
     gid = _group_of(api, data)
     if gid:
         return f"g{gid}"
@@ -592,11 +570,6 @@ def _forget_recent(api: str, data: dict) -> None:
     key = _target_key(api, data)
     if key:
         _recent_out.pop(key, None)
-
-
-
-
-
 
 
 
@@ -664,7 +637,6 @@ def log_rate_drop(key: str, count: int = 1) -> None:
 
 
 
-
 def typing_gap(next_text: str) -> float | None:
     """发下一条之前停几秒：基础停顿 + 下一条字数 × 每字时间，封顶，±15% 抖动，偶尔多停 2~5 秒。
 
@@ -677,7 +649,6 @@ def typing_gap(next_text: str) -> float | None:
     base = max(0, int(_qw("send", "gap_base_ms", 800) or 0))
     per_char = max(0, int(_qw("send", "gap_per_char_ms", 100) or 0))
     cap = max(500, int(_qw("send", "gap_max_ms", 8000) or 8000))
-
     chars = len(re.sub(r"\s+", "", strip_mention_marks(_SILENCE_RE.sub("", next_text or ""))))
     ms = min(cap, base + chars * per_char) * random.uniform(0.85, 1.15)
     if random.random() < float(_qw("send", "long_pause_probability", 0.1) or 0):
@@ -750,7 +721,6 @@ def install() -> None:
                 if found:
                     data = {**data, "message": new_message}
                     if not has_content:
-
                         if group_id:
                             from .wake_policy import note_silence
 
@@ -763,7 +733,6 @@ def install() -> None:
                 new_message, changed, has_content = await _apply_mentions(self, original, data["message"], group_id)
                 if changed:
                     if not has_content:
-
                         rid = next((s.data.get("id") for s in new_message if s.type == "reply"), None)
                         if rid and group_id:
                             _pending_ref[group_id] = (rid, time.time())
@@ -778,7 +747,6 @@ def install() -> None:
 
                         data = {**data, "message": Message([MessageSegment.reply(rid), *segs])}
             except Exception:
-
                 with contextlib.suppress(Exception):
                     data = {**data, "message": _clean_marks_only(data["message"])}
         outcome = "已发送"
@@ -795,7 +763,6 @@ def install() -> None:
                     _forget_recent(api, data)
                     outcome = f"拦截（{'、'.join(res.hits)}），改发提示"
                 elif _joined_hit(api, cleaned):
-
                     data = _blocked_payload(api, data)
                     log_event(api, ["分条拼接后命中"], True, length=res.length, target=rate_key(api, data) or "")
                     outcome = "拦截（分条拼接后命中），改发提示"
@@ -805,7 +772,6 @@ def install() -> None:
                         outcome = f"已发送（打码：{'、'.join(res.hits)}）"
                     data = cleaned
             except Exception:
-
                 data = _blocked_payload(api, data)
                 log_event(api, ["守卫异常"], True, target=rate_key(api, data) or "")
                 outcome = "拦截（守卫异常），改发提示"
@@ -820,7 +786,6 @@ def install() -> None:
         if api in _SEND_APIS:
             _trace_sent(api, data, outcome, started=_t_send)
         if group_id:
-
             try:
                 from .wake_policy import note_spoke
 

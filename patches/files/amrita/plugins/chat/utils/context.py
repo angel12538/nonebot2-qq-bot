@@ -1,14 +1,17 @@
 """上下文构建工具
 
-build_train_dict(): 构建与 chat 主流程完全一致的 system prompt（含格式说明与 EXTRA 规则）
+build_chat_prompts() / build_train_dict(): 构建与 chat 主流程一致的 system prompt 和工具上下文。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
+from nonebot.adapters import Event as BaseEvent
 from nonebot_plugin_amrita.memory import MemorySchema
+
+from amrita.platform.dto import Envelope
+from amrita.platform.shim import envelope_from
 
 from ..config import Config, config_manager
 from ..skills import build_skill_usage_prompt
@@ -55,10 +58,66 @@ def _format_desc_legacy() -> str:
     )
 
 
+def _resolve_train_meta(
+    target: Envelope | BaseEvent | None,
+) -> tuple[bool, str, str, str, str, int, float]:
+    """统一提取 (is_group, group_id, self_id, user_id, user_name, message_id, sent_ts)。"""
+    if target is None:
+        return False, "", "", "", "", 0, 0.0
+    env = (
+        target if isinstance(target, Envelope) else envelope_from(target, strict=False)
+    )
+    if env is not None:
+        raw = env.raw
+        mid = getattr(raw, "message_id", 0) or getattr(env, "message_id", 0) or 0
+        try:
+            mid_int = int(mid)
+        except (TypeError, ValueError):
+            mid_int = 0
+        sent = getattr(raw, "time", 0) or getattr(env, "timestamp", 0) or 0
+        try:
+            sent_f = float(sent)
+        except (TypeError, ValueError):
+            sent_f = 0.0
+        return (
+            env.is_group,
+            env.scope.id if env.is_group else "",
+            str(env.self_id or ""),
+            str(env.actor.user_id or ""),
+            str(env.actor.nickname or ""),
+            mid_int,
+            sent_f,
+        )
+    gid = getattr(target, "group_id", None)
+    is_group = gid is not None
+    self_id = str(getattr(target, "self_id", ""))
+    user_id = str(getattr(target, "user_id", ""))
+    sender = getattr(target, "sender", None)
+    user_name = str(getattr(sender, "nickname", "") or "")
+    try:
+        mid_int = int(getattr(target, "message_id", 0) or 0)
+    except (TypeError, ValueError):
+        mid_int = 0
+    try:
+        sent_f = float(getattr(target, "time", 0) or 0)
+    except (TypeError, ValueError):
+        sent_f = 0.0
+    return is_group, str(gid) if is_group else "", self_id, user_id, user_name, mid_int, sent_f
+
+
+def _resolve_train_context(
+    target: Envelope | BaseEvent,
+) -> tuple[bool, str, str, str]:
+    is_group, _gid, self_id, user_id, user_name, _mid, _ts = _resolve_train_meta(target)
+    return is_group, self_id, user_id, user_name
+
+
+def _group_id_int(gid: str) -> int | str:
+    return int(gid) if gid.isdigit() else gid
+
+
 def _long_term_block(event=None) -> str:
     """注入有效的分类记忆及待续话题，保留 ID 供工具精确更新。"""
-    from pathlib import Path
-
     try:
         from qq_tools.memory_store import prompt_block, read_lines
 
@@ -66,9 +125,8 @@ def _long_term_block(event=None) -> str:
         if event is None:
             path = root / "facts.md"
         else:
-            from nonebot.adapters.onebot.v11 import GroupMessageEvent
-
-            key = f"g{event.group_id}" if isinstance(event, GroupMessageEvent) else f"u{event.user_id}"
+            is_group, gid, _sid, uid, _uname, _mid, _ts = _resolve_train_meta(event)
+            key = f"g{gid}" if is_group else f"u{uid}"
             path = root / "facts" / f"{key}.md"
         return prompt_block(read_lines(path))
     except Exception:
@@ -99,7 +157,6 @@ _rules_cache: dict[Path, tuple[int, str]] = {}
 
 
 def _rule_block(path: Path, label: str) -> str:
-    """从对应文件取规则，文件改动后下次请求生效。"""
     try:
         mtime = path.stat().st_mtime_ns
         cached = _rules_cache.get(path)
@@ -113,7 +170,6 @@ def _rule_block(path: Path, label: str) -> str:
 
 
 def _split_card(card: str) -> tuple[str, str]:
-    """按标题切人设卡：标题带〔完整〕的小节只进完整版，其余小节两版都有。标记本身会去掉。"""
     import re as _re
 
     full: list[str] = []
@@ -121,7 +177,9 @@ def _split_card(card: str) -> tuple[str, str]:
     for part in _re.split(r"(?m)^(?=#{1,2} )", card.replace("\r\n", "\n")):
         head, _, body = part.partition("\n")
         if _FULL_MARK in head:
-            full.append(head.replace(f" {_FULL_MARK}", "").replace(_FULL_MARK, "") + "\n" + body)
+            full.append(
+                head.replace(f" {_FULL_MARK}", "").replace(_FULL_MARK, "") + "\n" + body
+            )
         else:
             full.append(part)
             core.append(part)
@@ -129,8 +187,6 @@ def _split_card(card: str) -> tuple[str, str]:
 
 
 def _persona_for(event, card: str, fresh: bool = False) -> str:
-    """人设卡注入节奏：每个会话第一次、人设卡改动后、以及此后每 4 次发完整版，其余发核心版。
-    fresh=True 表示对话历史是空的（刚 /session clear、归档或超时重开），这次直接发完整版并重新计数。"""
     import hashlib
     import json as _json
     import time as _time
@@ -139,26 +195,34 @@ def _persona_for(event, card: str, fresh: bool = False) -> str:
     if full == core:
         return full
     try:
-        key = f"g{event.group_id}" if isinstance(event, GroupMessageEvent) else f"u{event.user_id}"
+        is_group, gid, _sid, uid, _uname, _mid, _ts = _resolve_train_meta(event)
+        key = f"g{gid}" if is_group else f"u{uid}"
         sig = hashlib.sha256(full.encode("utf-8")).hexdigest()[:12]
         try:
             state = _json.loads(_PERSONA_STATE.read_text(encoding="utf-8"))
         except Exception:
             state = {}
         entry = state.get(key) or {}
-        count = int(entry.get("count", 0)) if entry.get("sig") == sig and not fresh else 0
+        count = (
+            int(entry.get("count", 0))
+            if entry.get("sig") == sig and not fresh
+            else 0
+        )
         every = max(1, int(_qw("persona", "full_every_n", _FULL_EVERY)))
         use_full = count % every == 0
-        state[key] = {"count": count + 1, "sig": sig, "at": int(_time.time()), "last": "full" if use_full else "core"}
+        state[key] = {
+            "count": count + 1,
+            "sig": sig,
+            "at": int(_time.time()),
+            "last": "full" if use_full else "core",
+        }
         _PERSONA_STATE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _PERSONA_STATE.with_suffix(".tmp")
         tmp.write_text(_json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(_PERSONA_STATE)
     except Exception:
-
         return full
     return full if use_full else core.rstrip("\n") + "\n" + _CORE_REMINDER
-
 
 
 _STALE_CHAT_MIN = 10
@@ -167,22 +231,16 @@ _WEEKDAYS = "一二三四五六日"
 
 
 def _time_block(event, *, proactive: bool = False) -> str:
-    """时间感知：给出现在的时间和触发消息有多旧，并直接告诉模型这条属于哪一档。
-
-    聊天记录里每条消息带时间，但没有「现在」做参照，模型算不出多久前；
-    处理延迟（防抖、排队、机器人重启后补发）也会让消息变旧。
-    """
     import time as _time
 
     if not _qw("time_sense", "enabled", True):
         return ""
     chat_min = max(1, int(_qw("time_sense", "stale_chat_minutes", _STALE_CHAT_MIN)))
-    silent_min = max(chat_min, int(_qw("time_sense", "stale_silent_minutes", _STALE_SILENT_MIN)))
+    silent_min = max(
+        chat_min, int(_qw("time_sense", "stale_silent_minutes", _STALE_SILENT_MIN))
+    )
     now = _time.time()
-    try:
-        sent = float(getattr(event, "time", 0) or 0)
-    except (TypeError, ValueError):
-        sent = 0.0
+    _ig, _gid, _sid, _uid, _un, _mid, sent = _resolve_train_meta(event)
     lt = _time.localtime(now)
     now_text = f"{_time.strftime('%Y-%m-%d', lt)} 星期{_WEEKDAYS[lt.tm_wday]} {_time.strftime('%H:%M', lt)}"
     if proactive:
@@ -217,16 +275,14 @@ _STICKER_DIR = Path.cwd() / "stickers"
 
 
 def _sticker_block(event) -> str:
-    """本地补丁：常用表情摘要（对应 qq-bridge socialV2.sticker.includeInPrompt）。
-    列几张有描述的表情，她不用先查 list_stickers 就知道手上有什么图；每次随机换一批，免得总用同几张。
-    描述、笔记、标签都是之前她自己或群友留下的文字，单行化、截短后只当说明用。"""
     import json as _json
     import random as _random
     import re as _re
 
     if not _qw("sticker", "include_in_prompt", True):
         return ""
-    if not isinstance(event, GroupMessageEvent) and not _qw("sticker", "allow_private", False):
+    is_group, _gid, _sid, _uid, _un, _mid, _ts = _resolve_train_meta(event)
+    if not is_group and not _qw("sticker", "allow_private", False):
         return ""
     limit = int(_qw("sticker", "prompt_max", 8) or 0)
     if limit <= 0:
@@ -237,11 +293,15 @@ def _sticker_block(event) -> str:
 
     items: list[tuple[str, str, str]] = []
     try:
-        favs = _json.loads((_STICKER_DIR / "qq_favorites.json").read_text(encoding="utf-8"))
+        favs = _json.loads(
+            (_STICKER_DIR / "qq_favorites.json").read_text(encoding="utf-8")
+        )
         for sid, e in (favs or {}).items():
             desc = _one_line(e.get("note") or e.get("remark"), 30)
             if desc:
-                items.append((sid, desc, _one_line("、".join(e.get("tags") or []), 30)))
+                items.append(
+                    (sid, desc, _one_line("、".join(e.get("tags") or []), 30))
+                )
     except Exception:
         pass
     try:
@@ -249,14 +309,23 @@ def _sticker_block(event) -> str:
         for name, e in (index or {}).items():
             desc = _one_line(e.get("desc"), 30)
             if desc and (_STICKER_DIR / name).is_file():
-                items.append((name, desc, _one_line("、".join(e.get("tags") or []), 30)))
+                items.append(
+                    (name, desc, _one_line("、".join(e.get("tags") or []), 30))
+                )
     except Exception:
         pass
     if not items:
         return ""
     picked = _random.sample(items, min(limit, len(items)))
-    lines = [f"- {sid}：{desc}" + (f"（{tags}）" if tags else "") for sid, desc, tags in picked]
-    more = f"，图库里一共 {len(items)} 张有描述的，想找别的用 list_stickers" if len(items) > len(picked) else ""
+    lines = [
+        f"- {sid}：{desc}" + (f"（{tags}）" if tags else "")
+        for sid, desc, tags in picked
+    ]
+    more = (
+        f"，图库里一共 {len(items)} 张有描述的，想找别的用 list_stickers"
+        if len(items) > len(picked)
+        else ""
+    )
     return (
         "【常用表情】\n"
         f"手上的表情随手挑几张给你（每次不一样{more}）。想发就用 send_sticker 直接填 id，拿不准长什么样先 get_sticker_image 看一眼：\n"
@@ -266,50 +335,51 @@ def _sticker_block(event) -> str:
 
 
 def _rhythm_block(event) -> str:
-    """节奏：这次为什么叫醒她、能不能不回、现在是什么节奏、怎么调。"""
-    if not isinstance(event, GroupMessageEvent):
+    is_group, gid, _sid, _uid, _un, mid, _ts = _resolve_train_meta(event)
+    if not is_group:
         return (
             "【节奏】\n这是私聊，对方在直接找你，要回（短一点也行），不要用「〔不回〕」。\n【节奏结束】\n"
         )
     try:
         from . import wake_policy as wp
 
-        reason = wp.wake_reason(event.group_id, getattr(event, "message_id", 0))
-        rhythm = wp.describe_rhythm(event.group_id)
+        gkey = _group_id_int(gid)
+        reason = wp.wake_reason(gkey, mid)
+        rhythm = wp.describe_rhythm(gkey)
     except Exception:
         return ""
     lines = []
     if reason:
         lines.append(f"这次叫醒你的原因：{wp.REASON_TEXT.get(reason, reason)}。")
-    may_skip = bool(_qw("rhythm", "allow_silence", True)) and reason is not None and reason not in wp.DIRECT_REASONS
+    may_skip = (
+        bool(_qw("rhythm", "allow_silence", True))
+        and reason is not None
+        and reason not in wp.DIRECT_REASONS
+    )
     if may_skip:
         lines.append(
             f"这次不是在叫你，可以不回：看完觉得没必要接、插不上或没兴趣，就只回「{wp.SILENCE_MARK}」，"
             "这条不会发出去；能接、想接就正常说，别把不回当默认。"
         )
     else:
-        lines.append(f"这次是直接找你，要回（短一点也行），不要用「{wp.SILENCE_MARK}」。")
+        lines.append(
+            f"这次是直接找你，要回（短一点也行），不要用「{wp.SILENCE_MARK}」。"
+        )
     lines.append(f"你现在的节奏：{rhythm}。")
     return "【节奏】\n" + "\n".join(lines) + "\n【节奏结束】\n"
 
 
 def _unread_block(event) -> str:
-    """回复前看一眼群：告诉模型自上次看群以来来了多少条，并推进已读水位。
-
-    只给条数和时间，不把群友原文放进系统提示（原文属于不可信内容，
-    需要时由模型用 read_context 读取）。每次回复只调用一次。
-    """
-    if not isinstance(event, GroupMessageEvent):
+    is_group, gid, _sid, _uid, _un, _mid, _ts = _resolve_train_meta(event)
+    if not is_group:
         return ""
     try:
         import time as _time
 
         from .wake_policy import take_unread
 
-
         show = bool(_qw("wait", "unread_hint", True))
-
-        count, last_ts = take_unread(event.group_id)
+        count, last_ts = take_unread(_group_id_int(gid))
     except Exception:
         return ""
     if count <= 1 or not show:
@@ -336,7 +406,6 @@ def _unread_block(event) -> str:
 
 
 def _proactive_block() -> str:
-    """冷场开话题的要求优先于普通对话的人设示例。"""
     return (
         "【主动开话题】\n"
         "这是定时检查给的一次自愿开话题机会，当前没有需要回复的群消息。"
@@ -353,17 +422,12 @@ def _proactive_block() -> str:
 
 
 async def build_chat_prompts(
-    event: MessageEvent, memory: MemorySchema, config: Config
+    event: Envelope | BaseEvent, memory: MemorySchema, config: Config
 ) -> tuple[dict[str, str], str]:
-    """从独立来源组装聊天系统提示和工具判断上下文。"""
-    train = (
-        config_manager.group_train
-        if isinstance(event, GroupMessageEvent)
-        else config_manager.private_train
-    )
-    proactive = isinstance(event, GroupMessageEvent) and is_proactive(
-        getattr(event, "message_id", 0)
-    )
+    """从独立来源组装聊天系统提示和工具判断上下文（兼容 Envelope 与原始 MessageEvent）。"""
+    is_group, _gid, self_id, user_id, user_name, mid, _ts = _resolve_train_meta(event)
+    train = config_manager.group_train if is_group else config_manager.private_train
+    proactive = is_group and is_proactive(mid)
     format_desc = (
         _format_desc_tagged()
         if config.function.message_type == "xml"
@@ -378,9 +442,9 @@ async def build_chat_prompts(
     role_card = _persona_for(
         event,
         train["content"]
-        .replace("{self_id}", str(event.self_id))
-        .replace("{user_id}", str(event.user_id))
-        .replace("{user_name}", str(event.sender.nickname)),
+        .replace("{self_id}", self_id)
+        .replace("{user_id}", user_id)
+        .replace("{user_name}", user_name),
         fresh=not getattr(getattr(memory, "memory_json", None), "messages", None),
     )
     shared_context = (
@@ -417,7 +481,7 @@ async def build_chat_prompts(
 
 
 async def build_train_dict(
-    event: MessageEvent, memory: MemorySchema, config: Config
+    event: Envelope | BaseEvent, memory: MemorySchema, config: Config
 ) -> dict[str, str]:
     """构建聊天系统提示。"""
     train, _ = await build_chat_prompts(event, memory, config)

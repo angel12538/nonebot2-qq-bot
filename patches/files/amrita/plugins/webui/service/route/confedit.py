@@ -57,7 +57,7 @@ def get_field_info(
 
             if i < len(field_parts) - 1:
                 field_annotation = current_field_info.annotation
-                if hasattr(field_annotation, "__origin__"):
+                if hasattr(field_annotation, "__origin__"):  # 泛型：无法深入，取当前层
                     description = (
                         current_field_info.description
                         if current_field_info.description
@@ -104,7 +104,7 @@ def get_field_info(
         )
         return description, default, annotation
     except Exception:
-
+        # 路径/类型异常统一视为「无此字段」，不向上抛
         return "", None, None
 
 
@@ -166,7 +166,7 @@ def try_parse_value(value_str: Any) -> Any:
 def is_string_field(annotation: Any) -> bool:
     """字段声明的就是纯字符串（含 Literal[str] / str | None）。
 
-    这类字段不能走字面量解析：否则 "0" 这种内容会被改写成 int，
+    这类字段不能走字面量解析：否则 "1234567890" 这种内容会被改写成 int，
     再被 pydantic 以「Input should be a valid string」拒绝。
     """
     if annotation is str:
@@ -252,7 +252,7 @@ def unflatten_config_fields(
         parsed_value = value
         if isinstance(value, str) and config_class is not None:
             field_type = resolve_leaf_annotation(config_class, key, sep)
-
+            # 路径没走到真实字段（落在自由格式容器里）时保持提交时的字符串
             if (
                 field_type is not None
                 and not is_string_field(field_type)
@@ -282,7 +282,7 @@ async def get_plugin_config_data(plugin_name: str) -> dict[str, Any]:
         config_instance = config_manager.get_config_instance_not_none(plugin_name)
         config_data = config_instance.model_dump()
     else:
-
+        # 未加载过则从存储读取，避免拿不到实例
         config_instance = await config_manager.get_config(plugin_name)
         config_data = config_instance.model_dump()
 
@@ -290,7 +290,7 @@ async def get_plugin_config_data(plugin_name: str) -> dict[str, Any]:
 
 
 def calculate_config_hash(config_data: dict[str, Any]) -> str:
-
+    # 排序键保证同内容同哈希（用于并发冲突检测）
     config_str = json.dumps(config_data, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(config_str.encode("utf-8")).hexdigest()
 
@@ -323,7 +323,7 @@ async def save_plugin_config(owner_name: str, request: Request):
     try:
         config_manager = UniConfigManager()
 
-
+        # 先确认配置类已注册：否则下面的 get_config 会抛 KeyError，被兜成 500
         if not config_manager.has_config_class(owner_name):
             return fail(404, f"插件 {owner_name} 未注册配置类")
         config_class = config_manager.get_config_class_by_name(owner_name)
@@ -339,14 +339,14 @@ async def save_plugin_config(owner_name: str, request: Request):
             )
             current_config_data = current_config_instance.model_dump()
         else:
-
+            # 未加载过则从存储读取
             current_config_instance = await config_manager.get_config(owner_name)
             current_config_data = current_config_instance.model_dump()
 
         current_flat_config_data = flatten_config_fields(current_config_data)
         current_hash = calculate_config_hash(current_flat_config_data)
 
-
+        # 哈希不匹配说明并发修改，拒绝写入
         if provided_hash != current_hash:
             return fail(
                 409,
@@ -356,13 +356,13 @@ async def save_plugin_config(owner_name: str, request: Request):
 
         nested_config_data = unflatten_config_fields(new_config_data, config_class)
 
-
+        # 增量保存：只覆盖提交的字段，未提交的保留当前值
         merged_config = deep_merge(current_config_data, nested_config_data)
 
         try:
             new_config_instance = config_class.model_validate(merged_config)
         except ValidationError as e:
-
+            # 只有「提交数据」的校验失败才算输入错误；读盘失败仍归 500
             logger.warning(f"Invalid config for {owner_name}: {e}")
             return fail(
                 400,
@@ -394,7 +394,7 @@ async def get_plugin_config_schema(owner_name: str):
         config_class = config_manager.get_config_class_by_name(owner_name)
         assert config_class is not None
 
-
+        # 有实例用当前值，无实例用默认值（未配置过的插件）
         if config_manager.has_config_instance(owner_name):
             config_instance = config_manager.get_config_instance_not_none(owner_name)
             config_data = config_instance.model_dump()
