@@ -61,7 +61,7 @@ py -3.13 -m venv .venv
 
 `patches/apply.py` 会将仓库中的补丁应用到虚拟环境中与版本匹配的依赖。`configure.py` 只创建缺失的配置文件，首次运行会生成 WebUI 密码和 OneBot 接入令牌。
 
-1. **模型**：在 `config/chat/models/default.json` 填写模型 ID、OpenAI 兼容网关地址和 API Key。调用 QQ 工具需要所选模型支持工具调用。
+1. **模型**：在 `config/chat/models/` 下分别填写主预设 `default.json` 和备用预设 `vision_backup.json` 的模型 ID、OpenAI 兼容网关地址和 API Key。主模型可用 `aggregate/qwen4-max`，备用示例为 `aggregate/glm-5v-turbo`。请按网关实际提供的模型填写，确保备用模型支持图片输入和所需的 QQ 工具调用。
 2. **白名单**：在 `config/qianwen/config.toml` 的 `whitelist.groups` 和 `whitelist.private` 填写允许交互的群号和 QQ 号。需要聊天管理权限时填写 `admin.superusers`。生成后的白名单与管理员列表均为空。
 3. **OneBot**：将客户端的反向 WebSocket 指向 `ws://127.0.0.1:8080/onebot/v11/ws`，使用 `.env` 的 `ONEBOT_ACCESS_TOKEN`。再在 `qq_tools/config.json` 中配置客户端的 HTTP API 地址和令牌，供 MCP 工具读取消息、发送表情等。
 4. **启动**：运行下面的命令。登录面板后，可按需开启主动接话、晚间提炼和对话追踪。必应默认开启，百度千帆需要先提供 Key 再启用。千帆 Key 可在面板保存，也可在本地 `.env` 设置 `BAIDU_API_KEY`。
@@ -71,6 +71,12 @@ py -3.13 -m venv .venv
 ```
 
 已有部署更新时，将仓库更新到最新提交后重启机器人，即可加载 `guards/nightly_memory.py` 中的晚间提炼修复。
+
+### 备用模型与错误提示
+
+主模型请求失败时，Amrita 会按预设列表尝试备用模型。纯文本和带图请求都可能切换，备用网关也会收到相应的对话内容和附件。请使用可信的网关。新配置默认关闭群聊和私聊中的详细报错，管理员仍可在日志中排查。
+
+已有部署可重新运行 `configure.py` 补齐缺失的预设文件。脚本不会覆盖已有配置。填好备用模型后，在 `config/chat/config.toml` 的 `[preset_extension]` 下设置 `backup_preset_list = ["vision_backup"]`，在 `[meta]` 下设置 `error_report = false`。不用备用模型时将列表设为 `[]`。
 
 ## 修改人设提示词
 

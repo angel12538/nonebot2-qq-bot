@@ -1,0 +1,21 @@
+{
+  "name": "vision_backup",
+  "model": "aggregate/glm-5v-turbo",
+  "base_url": "https://gateway.invalid/v1",
+  "api_key": "",
+  "protocol": "openai",
+  "max_context": 65536,
+  "max_output": 4096,
+  "config": {
+    "top_k": 50,
+    "top_p": 0.8,
+    "temperature": 0.7,
+    "stream": true,
+    "multimodal": true,
+    "cot_model": false
+  },
+  "thinking_config": {
+    "thinking_effort": null,
+    "content_mode": "optional"
+  }
+}

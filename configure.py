@@ -37,8 +37,10 @@ def main():
     chat["core"]["function_config"]["agent_mcp_server_scripts"] = ["stdio://" + json.dumps(command)]
     write_missing(ROOT / "config" / "chat" / "config.toml", tomli_w.dumps(chat))
     write_missing(ROOT / "config" / "qianwen" / "config.toml", (EXAMPLES / "qianwen.toml").read_text(encoding="utf-8"))
-    write_missing(ROOT / "config" / "chat" / "models" / "default.json", (EXAMPLES / "model.json").read_text(encoding="utf-8"))
-    print("本地运行配置已就绪。请填写模型和 QQ 白名单，并配置 OneBot 接入。")
+    models = ROOT / "config" / "chat" / "models"
+    write_missing(models / "default.json", (EXAMPLES / "model.json").read_text(encoding="utf-8"))
+    write_missing(models / "vision_backup.json", (EXAMPLES / "vision_backup.json").read_text(encoding="utf-8"))
+    print("本地运行配置已就绪。请配置主模型、备用模型、QQ 白名单和 OneBot 接入。")
 
 
 if __name__ == "__main__":

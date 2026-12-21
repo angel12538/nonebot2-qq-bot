@@ -48,7 +48,7 @@ reasoning_aware_tools = false
 tool_prediction = false
 
 [preset_extension]
-backup_preset_list = []
+backup_preset_list = ["vision_backup"]
 
 [session]
 session_control = false
@@ -67,7 +67,7 @@ allow_script_execution = false
 [meta]
 enable = true
 reflection = true
-error_report = true
+error_report = false
 stream_reasoning = false
 reasoning = true
 tool_call = false
