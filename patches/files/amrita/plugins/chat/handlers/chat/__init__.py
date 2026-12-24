@@ -107,6 +107,19 @@ def _trace_begin(events, session_id, t0, t_batch, train, user_input):
         return None
 
 
+def _sanitize_memory_messages(data) -> None:
+    cleaned_messages = []
+    for mem in data.messages:
+        if isinstance(mem, (Message, ToolResult)) and not (
+            mem.content is None or isinstance(mem.content, str)
+        ):
+            mem.content = [i for i in mem.content if isinstance(i, Content)]
+        if ChatMemoryBackend._is_empty_assistant_message(mem):
+            continue
+        cleaned_messages.append(mem)
+    data.messages = cleaned_messages
+
+
 async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     """
     聊天处理器入口函数。
@@ -178,17 +191,7 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     )
     data = memory.memory_json
 
-    #  清理异常 content（Core 1.4 起 ToolResult 也可能携带内容块列表）并剔除历史空 assistant 消息
-    cleaned_messages = []
-    for mem in data.messages:
-        if isinstance(mem, (Message, ToolResult)) and not (
-            mem.content is None or isinstance(mem.content, str)
-        ):
-            mem.content = [i for i in mem.content if isinstance(i, Content)]
-        if ChatMemoryBackend._is_empty_assistant_message(mem):
-            continue
-        cleaned_messages.append(mem)
-    data.messages = cleaned_messages
+    _sanitize_memory_messages(data)
 
     # 会话超时 / 继续恢复
     await SessionManager(
@@ -233,10 +236,14 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
     final_content = await expand_media_in_content(
         final_content, multimodal=multimodal, budget=media_budget
     )
+    initial_memory_json = memory.memory_json
+    initial_msg_count = len(initial_memory_json.messages)
+    initial_abstract = initial_memory_json.abstract
     memory_view = memory.memory_json.model_copy()
     memory_view.messages = await expand_media_in_messages(
         memory_view.messages, multimodal=multimodal, budget=media_budget
     )
+    memory_backend = ChatMemoryBackend(memory, memory_view)
 
     #  阶段 3：构建策略与 prompt
     strategy = build_agent_strategy(config.llm)
@@ -289,7 +296,7 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
         chat_man=bot_chat_manager,
         backend=BackendSlots(
             NoopAbilityBackend(),
-            ChatMemoryBackend(memory, memory_view),
+            memory_backend,
         ),
         backend_options=DatabackendOptions(
             skip_mcp_fetch=True,
@@ -333,6 +340,24 @@ async def entry(event: MessageEvent, matcher: Matcher, bot: Bot):
                 debug_log("继续运行...")
                 if _trace:
                     _trace.mark("运行", "拿到会话锁，开始运行", since=_trace_t_built)
+
+                latest_memory: MemorySchema = await cudr.get_memory(session_id)
+                latest_json = latest_memory.memory_json
+                if (
+                    latest_json is not initial_memory_json
+                    or len(latest_json.messages) != initial_msg_count
+                    or latest_json.abstract != initial_abstract
+                ):
+                    _sanitize_memory_messages(latest_json)
+                    fresh_view = latest_json.model_copy()
+                    fresh_view.messages = await expand_media_in_messages(
+                        fresh_view.messages,
+                        multimodal=multimodal,
+                        budget=MediaExpandBudget(config.context.max_images_per_request),
+                    )
+                    memory_backend.memory_val = latest_memory
+                    memory_backend.memory_view = fresh_view
+                    debug_log("拿到会话锁后检测到记忆已更新，已刷新 memory_view")
 
                 #  私聊模式后台超时监控：Agent 工作时间超过阈值仍未返回时提示用户如何终止任务
                 stream.start_monitor()
